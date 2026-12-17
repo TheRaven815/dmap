@@ -1,0 +1,33 @@
+# Winget package manifest template for dmap (Portable + InnoSetup)
+# Reference schema: https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
+PackageIdentifier: RavenCorp.dmap
+PackageVersion: 0.1.0
+PackageLocale: en-US
+Publisher: RavenCorp
+PublisherUrl: https://github.com/TheRaven815
+PackageUrl: https://github.com/TheRaven815/dmap
+PackageName: dmap — Disk Space Analyzer
+License: MIT OR Apache-2.0
+LicenseUrl: https://github.com/TheRaven815/dmap/blob/main/LICENSE-MIT
+ShortDescription: Ultra-fast native Rust disk space analyzer combining WizTree NTFS $MFT reading with WinDirStat Cushion Treemaps.
+Tags:
+  - disk-usage
+  - ntfs
+  - mft
+  - treemap
+  - windirstat
+  - wiztree
+  - rust
+Installers:
+  - Architecture: x64
+    InstallerType: zip
+    NestedInstallerType: portable
+    NestedInstallerFiles:
+      - RelativeFilePath: dmap-gui.exe
+        PortableCommandAlias: dmap
+      - RelativeFilePath: dmap-cli.exe
+        PortableCommandAlias: dmap-cli
+    InstallerUrl: https://github.com/TheRaven815/dmap/releases/download/v0.1.0/dmap-0.1.0-x86_64-pc-windows-msvc-portable.zip
+    InstallerSha256: REPLACE_WITH_SHA256_FROM_BUILD_PORTABLE_PS1
+ManifestType: singleton
+ManifestVersion: 1.6.0

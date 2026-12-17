@@ -1,0 +1,29 @@
+[package]
+name = "dmap-gui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+dmap-core.workspace = true
+dmap-scanner.workspace = true
+dmap-treemap.workspace = true
+eframe.workspace = true
+egui-phosphor.workspace = true
+rfd.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+winresource.workspace = true

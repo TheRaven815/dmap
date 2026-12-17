@@ -1,0 +1,75 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/dmap-core",
+    "crates/dmap-scanner",
+    "crates/dmap-treemap",
+    "crates/dmap-gui",
+    "crates/dmap-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+authors = ["RavenCorp"]
+repository = "https://github.com/TheRaven815/dmap"
+
+[workspace.dependencies]
+dmap-core = { path = "crates/dmap-core" }
+dmap-scanner = { path = "crates/dmap-scanner" }
+dmap-treemap = { path = "crates/dmap-treemap" }
+
+bitflags = "2"
+criterion = { version = "0.8", features = ["html_reports"] }
+eframe = "0.38"
+egui-phosphor = { version = "0.15", features = ["regular", "fill"] }
+flate2 = "1"
+libc = "0.2"
+regex = "1"
+rfd = "0.18"
+rustc-hash = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+winresource = "0.1"
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.dev]
+opt-level = 0
+debug = true
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+
+[profile.bench]
+inherits = "release"
+debug = true
+strip = "none"
