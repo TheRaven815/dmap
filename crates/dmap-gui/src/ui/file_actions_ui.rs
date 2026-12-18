@@ -2,7 +2,7 @@
 
 use dmap_core::{NodeFlags, NodeId, TreeArena};
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, Key, Margin, ProgressBar, RichText, Stroke, Vec2,
+    self, Align, Color32, CornerRadius, Key, Margin, RichText, Stroke, Vec2,
 };
 
 use crate::colors::ThemePalette;
@@ -12,6 +12,9 @@ use crate::file_ops::{
 use crate::format::{format_bytes, format_count, format_duration};
 use crate::icon::shared_window_icon;
 use crate::icons;
+use crate::ui::dialog::{
+    DialogSpec, dialog_body, dialog_footer, primary_button, secondary_button, show_dialog,
+};
 use crate::ui::treemap_pane::zoomable_dir_for_selection;
 
 /// Unified user command triggered from any right-click context menu or file-management shortcut.
@@ -333,232 +336,130 @@ pub fn show_delete_confirm_modal(
     palette: ThemePalette,
     state: &mut PendingDeleteConfirm,
 ) -> DeleteConfirmOutcome {
-    let mut outcome = DeleteConfirmOutcome::Pending;
     let is_perm = state.plan.mode == DeleteMode::Permanent;
     let has_deletable = !state.plan.deletable.is_empty();
+    let accent_col = if is_perm { palette.danger } else { palette.accent };
 
-    // Allow Escape to cancel safely.
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        return DeleteConfirmOutcome::Cancelled;
-    }
-
-    let accent_col = if is_perm {
-        palette.danger
+    let (title, icon, icon_color) = if !has_deletable {
+        ("Silme Engellendi", icons::SHIELD, palette.warning_text)
+    } else if is_perm {
+        (state.plan.mode.title_tr(), icons::WARNING, palette.danger)
     } else {
-        palette.accent
+        (state.plan.mode.title_tr(), icons::TRASH, palette.accent)
     };
 
-    egui::Window::new(state.plan.mode.title_tr())
-        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-        .collapsible(false)
-        .resizable(true)
-        .default_width(540.0)
-        .min_width(420.0)
-        .max_height(560.0)
-        .frame(
-            egui::Frame::window(&ctx.global_style())
-                .fill(palette.bg_surface)
-                .stroke(Stroke::new(1.5_f32, accent_col)),
-        )
-        .show(ctx, |ui| {
-            // Top danger / info banner
-            let (banner_bg, banner_border, banner_title, banner_desc) = if !has_deletable {
-                (
-                    palette.warning_bg,
-                    palette.warning_border,
-                    format!("{} Güvenlik Koruması: Silme Engellendi", icons::SHIELD),
-                    "Seçilen tüm öğeler kritik sistem koruması veya sanal düğüm kuralı nedeniyle silinemez.",
-                )
-            } else if is_perm {
-                (
-                    Color32::from_rgba_unmultiplied(palette.danger.r(), palette.danger.g(), palette.danger.b(), 28),
-                    palette.danger,
-                    format!(
-                        "{} DİKKAT: Kalıcı Silme (Geri Dönüşüm Kutusu'na Gitmez!)",
-                        icons::WARNING
-                    ),
-                    "Seçili öğeler doğrudan diskten silinecek ve geri alınamayacaktır. Lütfen hedefleri ve toplam boyutu dikkatle doğrulayın.",
-                )
+    let spec = DialogSpec {
+        id: "delete_confirm",
+        title,
+        icon,
+        icon_color,
+        width: 500.0,
+        closable: true,
+    };
+
+    let resp = show_dialog(ctx, palette, &spec, |ui| {
+        let mut outcome = DeleteConfirmOutcome::Pending;
+        let plan = &state.plan;
+        let count = plan.deletable.len();
+
+        dialog_body(ui, |ui| {
+            // Lead sentence
+            let lead = if !has_deletable {
+                "Seçilen öğeler kritik sistem koruması veya sanal düğüm kuralı nedeniyle silinemez."
+                    .to_string()
             } else {
-                (
-                    palette.accent_soft,
-                    palette.accent,
-                    format!("{} Geri Dönüşüm Kutusu'na Taşıma Onayı", icons::TRASH),
-                    "Seçili öğeler işletim sisteminin Geri Dönüşüm Kutusu'na taşınacaktır.",
-                )
+                let what = if count == 1 {
+                    "Bu öğe".to_string()
+                } else {
+                    format!("Bu {} öğe", format_count(count as u64))
+                };
+                if is_perm {
+                    format!("{what} diskten kalıcı olarak silinecek. Bu işlem geri alınamaz.")
+                } else {
+                    format!(
+                        "{what} Geri Dönüşüm Kutusu'na taşınacak; gerekirse oradan geri yükleyebilirsiniz."
+                    )
+                }
             };
+            ui.label(
+                RichText::new(lead)
+                    .size(12.5)
+                    .color(if is_perm && has_deletable {
+                        palette.danger
+                    } else {
+                        palette.text_secondary
+                    }),
+            );
 
-            egui::Frame::NONE
-                .fill(banner_bg)
-                .stroke(Stroke::new(1.0_f32, banner_border))
-                .corner_radius(CornerRadius::same(5))
-                .inner_margin(Margin::symmetric(10, 8))
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(banner_title)
-                            .strong()
-                            .size(12.5)
-                            .color(if is_perm { palette.danger } else { palette.text_primary }),
-                    );
-                    ui.label(
-                        RichText::new(banner_desc)
-                            .size(11.5)
-                            .color(palette.text_secondary),
-                    );
-                });
-
-            ui.add_space(8.0);
-
-            // Summary metrics card (explicitly showing name/count, allocated & logical size, and descendant item counts)
             if has_deletable {
-                egui::Frame::NONE
-                    .fill(palette.bg_elevated)
-                    .stroke(Stroke::new(1.0_f32, palette.border_subtle))
-                    .corner_radius(CornerRadius::same(5))
-                    .inner_margin(Margin::symmetric(10, 8))
-                    .show(ui, |ui| {
-                        egui::Grid::new("delete_confirm_metrics_grid")
-                            .num_columns(2)
-                            .spacing(Vec2::new(14.0, 4.0))
-                            .show(ui, |ui| {
-                                if state.plan.deletable.len() == 1 {
-                                    let only = &state.plan.deletable[0];
-                                    ui.label(RichText::new("Hedef:").color(palette.text_secondary));
-                                    ui.label(
-                                        RichText::new(&only.name)
-                                            .strong()
-                                            .color(palette.text_primary),
-                                    );
-                                    ui.end_row();
-                                } else {
-                                    ui.label(
-                                        RichText::new("Seçili Hedef:")
-                                            .color(palette.text_secondary),
-                                    );
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{} öğe (üst/alt yinelenenler ayıklandı)",
-                                            format_count(state.plan.deletable.len() as u64)
-                                        ))
-                                        .strong()
-                                        .color(palette.text_primary),
-                                    );
-                                    ui.end_row();
-                                }
-
-                                ui.label(
-                                    RichText::new("Toplam Boyut:").color(palette.text_secondary),
-                                );
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} diskteki  (Mantıksal: {})",
-                                        format_bytes(state.plan.total_allocated_bytes),
-                                        format_bytes(state.plan.total_logical_bytes),
-                                    ))
-                                    .strong()
-                                    .monospace()
-                                    .color(if is_perm {
-                                        palette.danger
-                                    } else {
-                                        palette.accent
-                                    }),
-                                );
-                                ui.end_row();
-
-                                ui.label(
-                                    RichText::new("Etkilenen Alt Öğe:")
-                                        .color(palette.text_secondary),
-                                );
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} dosya, {} klasör",
-                                        format_count(state.plan.total_files),
-                                        format_count(state.plan.total_dirs),
-                                    ))
-                                    .strong()
-                                    .color(palette.text_primary),
-                                );
-                                ui.end_row();
-                            });
-                    });
-
                 ui.add_space(6.0);
-
-                // Target paths list
-                ui.label(
-                    RichText::new("Silinecek Yollar:")
-                        .size(11.5)
-                        .strong()
-                        .color(palette.text_secondary),
-                );
                 egui::Frame::NONE
                     .fill(palette.bg_canvas)
                     .stroke(Stroke::new(1.0_f32, palette.border_subtle))
-                    .corner_radius(CornerRadius::same(4))
-                    .inner_margin(Margin::symmetric(8, 6))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(10, 8))
                     .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
                         egui::ScrollArea::vertical()
                             .id_salt("delete_confirm_targets_scroll")
-                            .max_height(145.0)
+                            .max_height(190.0)
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
-                                for item in &state.plan.deletable {
-                                    ui.horizontal(|ui| {
-                                        let kind_icon = if item.is_dir {
-                                            icons::FOLDER
-                                        } else {
-                                            icons::FILE
-                                        };
-                                        ui.label(RichText::new(kind_icon).size(12.0));
-                                        ui.label(
-                                            RichText::new(item.full_path.to_string_lossy())
-                                                .monospace()
-                                                .size(11.0)
-                                                .color(palette.text_primary),
-                                        );
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                ui.label(
-                                                    RichText::new(format_bytes(
-                                                        item.allocated_size,
-                                                    ))
-                                                    .monospace()
-                                                    .size(11.0)
-                                                    .color(palette.text_muted),
-                                                );
-                                            },
-                                        );
-                                    });
-                                    if let Some(warn_reason) = item.safety.reason() {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "   {} {warn_reason}",
-                                                icons::WARNING
-                                            ))
-                                            .size(11.0)
-                                            .color(palette.warning_text),
-                                        );
+                                for (i, item) in plan.deletable.iter().enumerate() {
+                                    if i > 0 {
+                                        ui.add_space(4.0);
                                     }
+                                    target_row(ui, palette, item, accent_col);
                                 }
                             });
                     });
+
+                // Totals line
+                let mut parts: Vec<String> = Vec::new();
+                if count > 1 {
+                    parts.push(format!(
+                        "Toplam {}",
+                        format_bytes(plan.total_allocated_bytes)
+                    ));
+                }
+                // A single plain file needs no "1 dosya" line.
+                let single_file = count == 1 && plan.total_dirs == 0;
+                if !single_file {
+                    if plan.total_files > 0 {
+                        parts.push(format!("{} dosya", format_count(plan.total_files)));
+                    }
+                    if plan.total_dirs > 0 {
+                        parts.push(format!("{} klasör", format_count(plan.total_dirs)));
+                    }
+                }
+                let logical = format_bytes(plan.total_logical_bytes);
+                if logical != format_bytes(plan.total_allocated_bytes) {
+                    parts.push(format!("mantıksal {logical}"));
+                }
+                if !parts.is_empty() {
+                    ui.label(
+                        RichText::new(parts.join("  ·  "))
+                            .size(11.5)
+                            .color(palette.text_muted),
+                    );
+                }
             }
 
             // Blocked critical system paths notice
-            if !state.plan.blocked.is_empty() {
-                ui.add_space(6.0);
+            if !plan.blocked.is_empty() {
+                ui.add_space(4.0);
                 egui::Frame::NONE
                     .fill(palette.warning_bg)
                     .stroke(Stroke::new(1.0_f32, palette.warning_border))
-                    .corner_radius(CornerRadius::same(4))
-                    .inner_margin(Margin::symmetric(8, 6))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(10, 8))
                     .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
                         ui.label(
                             RichText::new(format!(
-                                "{} Koruma Nedeniyle Hariç Tutulan Öğeler ({}):",
+                                "{}  Koruma nedeniyle hariç tutuldu ({})",
                                 icons::SHIELD,
-                                state.plan.blocked.len()
+                                plan.blocked.len()
                             ))
                             .strong()
                             .size(12.0)
@@ -569,91 +470,129 @@ pub fn show_delete_confirm_modal(
                             .max_height(80.0)
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
-                                for b in &state.plan.blocked {
-                                    let reason = b
-                                        .safety
-                                        .reason()
-                                        .unwrap_or("Kritik sistem yolu korumalı.");
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "• {} — {}",
-                                            b.full_path.to_string_lossy(),
-                                            reason
-                                        ))
-                                        .size(11.0)
-                                        .color(palette.text_secondary),
+                                for b in &plan.blocked {
+                                    let reason =
+                                        b.safety.reason().unwrap_or("Kritik sistem yolu korumalı.");
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!(
+                                                "{} — {reason}",
+                                                b.full_path.to_string_lossy()
+                                            ))
+                                            .size(11.0)
+                                            .color(palette.text_secondary),
+                                        )
+                                        .truncate(),
                                     );
                                 }
                             });
                     });
             }
 
-            // Explicit second-level confirmation checkboxes for warnings and Permanent Delete
-            if has_deletable && (state.plan.has_warnings || is_perm) {
-                ui.add_space(8.0);
-                if state.plan.has_warnings {
+            // Explicit second-level confirmation checkboxes
+            if has_deletable && (plan.has_warnings || is_perm) {
+                ui.add_space(4.0);
+                if plan.has_warnings {
                     ui.checkbox(
                         &mut state.confirmed_warning,
-                        RichText::new(format!(
-                            "{} Kritik sistem / özel bağlantı uyarısını okudum, devam etmek istiyorum.",
-                            icons::WARNING
-                        ))
-                        .size(12.0)
-                        .color(palette.warning_text),
+                        RichText::new("Sistem / özel bağlantı uyarısını okudum, devam et.")
+                            .size(12.0)
+                            .color(palette.warning_text),
                     );
                 }
                 if is_perm {
                     ui.checkbox(
                         &mut state.confirmed_permanent,
-                        RichText::new(
-                            "Bu işlemin geri alınamayacağını ve dosyaların kalıcı olarak silineceğini onaylıyorum.",
-                        )
-                        .size(11.5)
-                        .strong()
-                        .color(palette.danger),
+                        RichText::new("Bunun geri alınamayacağını anlıyorum.")
+                            .size(12.0)
+                            .color(palette.text_primary),
                     );
                 }
             }
-
-            ui.add_space(10.0);
-            ui.separator();
-
-            // Action buttons
-            let can_proceed = has_deletable
-                && (!is_perm || state.confirmed_permanent)
-                && (!state.plan.has_warnings || state.confirmed_warning);
-
-            ui.horizontal(|ui| {
-                if ui.button("Vazgeç (Esc)").clicked() {
-                    outcome = DeleteConfirmOutcome::Cancelled;
-                }
-
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    if has_deletable {
-                        let btn_fill = if is_perm {
-                            palette.danger
-                        } else {
-                            palette.accent
-                        };
-                        let confirm_btn = egui::Button::new(
-                            RichText::new(state.plan.mode.action_button_tr())
-                                .strong()
-                                .color(Color32::WHITE),
-                        )
-                        .fill(if can_proceed {
-                            btn_fill
-                        } else {
-                            palette.bg_elevated
-                        });
-                        if ui.add_enabled(can_proceed, confirm_btn).clicked() {
-                            outcome = DeleteConfirmOutcome::Confirmed;
-                        }
-                    }
-                });
-            });
         });
 
-    outcome
+        let can_proceed = has_deletable
+            && (!is_perm || state.confirmed_permanent)
+            && (!state.plan.has_warnings || state.confirmed_warning);
+
+        dialog_footer(ui, palette, |ui| {
+            if has_deletable {
+                let btn = primary_button(state.plan.mode.action_button_tr(), accent_col);
+                if ui.add_enabled(can_proceed, btn).clicked() {
+                    outcome = DeleteConfirmOutcome::Confirmed;
+                }
+            }
+            let cancel_label = if has_deletable { "Vazgeç" } else { "Kapat" };
+            if ui.add(secondary_button(cancel_label, palette)).clicked() {
+                outcome = DeleteConfirmOutcome::Cancelled;
+            }
+            if has_deletable && can_proceed && ui.input(|i| i.key_pressed(Key::Enter)) {
+                outcome = DeleteConfirmOutcome::Confirmed;
+            }
+        });
+
+        outcome
+    });
+
+    if resp.close_requested {
+        DeleteConfirmOutcome::Cancelled
+    } else {
+        resp.inner
+    }
+}
+
+/// One target row in the confirmation list: icon, name over path, size on the right.
+fn target_row(
+    ui: &mut egui::Ui,
+    palette: ThemePalette,
+    item: &crate::file_ops::DeleteTargetItem,
+    size_color: Color32,
+) {
+    ui.horizontal(|ui| {
+        let (glyph, tint) = if item.is_dir {
+            (icons::FOLDER, palette.folder_icon)
+        } else {
+            (icons::FILE, palette.file_icon)
+        };
+        ui.label(icons::tinted_fill(glyph, 18.0, tint));
+        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            ui.label(
+                RichText::new(format_bytes(item.allocated_size))
+                    .strong()
+                    .size(12.5)
+                    .color(size_color),
+            );
+            ui.add_space(8.0);
+            ui.with_layout(egui::Layout::top_down(Align::Min), |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&item.name)
+                            .strong()
+                            .size(12.5)
+                            .color(palette.text_primary),
+                    )
+                    .truncate(),
+                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(item.full_path.to_string_lossy())
+                            .size(11.0)
+                            .color(palette.text_muted),
+                    )
+                    .truncate(),
+                );
+            });
+        });
+    });
+    if let Some(warn_reason) = item.safety.reason() {
+        ui.label(
+            RichText::new(format!("{}  {warn_reason}", icons::WARNING))
+                .size(11.0)
+                .color(palette.warning_text),
+        );
+    }
 }
 
 /// Renders the live progress dialog while a batch deletion job runs on a background thread.
@@ -668,63 +607,89 @@ pub fn show_delete_progress_modal(
     } else {
         0.0
     };
+    let is_perm = job.mode == DeleteMode::Permanent;
+    let accent_col = if is_perm { palette.danger } else { palette.accent };
 
-    egui::Window::new(if job.mode == DeleteMode::Permanent {
-        "Kalıcı Silme Sürüyor..."
-    } else {
-        "Geri Dönüşüm Kutusu'na Taşınıyor..."
-    })
-    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-    .collapsible(false)
-    .resizable(false)
-    .default_width(460.0)
-    .min_width(460.0)
-    .show(ctx, |ui| {
-        ui.horizontal(|ui| {
-            ui.spinner();
-            ui.label(
-                RichText::new(format!(
-                    "İşleniyor: {} / {} öğe",
-                    format_count(p.completed as u64),
-                    format_count(p.total as u64),
-                ))
-                .strong()
-                .size(12.5)
-                .color(palette.text_primary),
-            );
-        });
-        ui.add_space(6.0);
-        ui.add(ProgressBar::new(frac).show_percentage());
-        ui.add_space(6.0);
-        if !p.current_path.is_empty() {
-            ui.label(
-                RichText::new(&p.current_path)
-                    .monospace()
-                    .size(10.5)
-                    .color(palette.text_secondary),
-            );
-        }
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(format!(
-                    "Başarılı: {}  ·  Hata: {}",
-                    p.succeeded_so_far, p.failed_so_far
-                ))
-                .size(11.0)
-                .color(palette.text_muted),
-            );
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                if job.cancelling {
+    let spec = DialogSpec {
+        id: "delete_progress",
+        title: if is_perm {
+            "Kalıcı olarak siliniyor"
+        } else {
+            "Geri Dönüşüm Kutusu'na taşınıyor"
+        },
+        icon: if is_perm { icons::WARNING } else { icons::TRASH },
+        icon_color: accent_col,
+        width: 440.0,
+        closable: false,
+    };
+
+    show_dialog(ctx, palette, &spec, |ui| {
+        dialog_body(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{} / {} öğe",
+                        format_count(p.completed as u64),
+                        format_count(p.total as u64),
+                    ))
+                    .strong()
+                    .size(12.5)
+                    .color(palette.text_primary),
+                );
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
-                        RichText::new("Durduruluyor...")
-                            .size(11.5)
-                            .color(palette.warning_text),
+                        RichText::new(format!("%{:.0}", frac * 100.0))
+                            .size(12.5)
+                            .color(palette.text_secondary),
                     );
-                } else if ui.button("Durdur").clicked() {
-                    job.request_cancel();
-                }
+                });
             });
+
+            // Slim custom progress track
+            let (rect, _) = ui.allocate_exact_size(
+                Vec2::new(ui.available_width(), 6.0),
+                egui::Sense::hover(),
+            );
+            let painter = ui.painter();
+            painter.rect_filled(rect, CornerRadius::same(3), palette.bar_track);
+            if frac > 0.0 {
+                let mut fill = rect;
+                fill.set_width((rect.width() * frac).max(6.0));
+                painter.rect_filled(fill, CornerRadius::same(3), accent_col);
+            }
+
+            ui.add(
+                egui::Label::new(
+                    RichText::new(if p.current_path.is_empty() {
+                        "Hazırlanıyor..."
+                    } else {
+                        p.current_path.as_str()
+                    })
+                    .size(11.0)
+                    .color(palette.text_muted),
+                )
+                .truncate(),
+            );
+
+            if p.failed_so_far > 0 {
+                ui.label(
+                    RichText::new(format!(
+                        "{} başarılı  ·  {} hata",
+                        format_count(p.succeeded_so_far as u64),
+                        format_count(p.failed_so_far as u64)
+                    ))
+                    .size(11.5)
+                    .color(palette.warning_text),
+                );
+            }
+        });
+
+        dialog_footer(ui, palette, |ui| {
+            if job.cancelling {
+                ui.add_enabled(false, secondary_button("Durduruluyor...", palette));
+            } else if ui.add(secondary_button("Durdur", palette)).clicked() {
+                job.request_cancel();
+            }
         });
     });
 }

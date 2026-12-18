@@ -1340,11 +1340,17 @@ impl eframe::App for DmapApp {
             let selected_nodes = self.tree_model.selected_nodes();
             let primary = self.tree_model.selected();
             if !selected_nodes.is_empty() {
+                // egui-winit turns Ctrl+C into `Event::Copy` and, on Windows, Shift+Del into
+                // `Event::Cut` instead of key events, so those shortcuts are read from the events.
                 let (del_pressed, shift_held, cmd_c, alt_enter, cmd_r) = ctx.input(|i| {
+                    let shift_del = i.modifiers.shift
+                        && !i.modifiers.command
+                        && i.events.iter().any(|e| matches!(e, egui::Event::Cut));
+                    let copy = i.events.iter().any(|e| matches!(e, egui::Event::Copy));
                     (
-                        i.key_pressed(Key::Delete),
+                        i.key_pressed(Key::Delete) || shift_del,
                         i.modifiers.shift,
-                        i.modifiers.command && i.key_pressed(Key::C),
+                        copy || (i.modifiers.command && i.key_pressed(Key::C)),
                         i.modifiers.alt && i.key_pressed(Key::Enter),
                         i.modifiers.command && i.key_pressed(Key::R),
                     )

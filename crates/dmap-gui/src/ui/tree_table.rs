@@ -1353,31 +1353,6 @@ fn show_directory_tree(
                     out_file_cmd,
                 );
             });
-
-            if resp.hovered() {
-                resp.on_hover_ui(|ui| {
-                    ui.label(RichText::new(arena.name(row.node_id)).strong());
-                    ui.label(
-                        RichText::new(arena.full_path_string(row.node_id))
-                            .monospace()
-                            .size(11.0)
-                            .color(palette.text_secondary),
-                    );
-                    ui.separator();
-                    ui.label(format!("Diskteki: {}", format_bytes(node.allocated_size)));
-                    ui.label(format!("Mantıksal: {}", format_bytes(node.logical_size)));
-                    if node.is_dir() {
-                        ui.label(format!(
-                            "İçerik: {} dosya, {} klasör",
-                            format_count(node.file_count as u64),
-                            format_count(node.dir_count as u64)
-                        ));
-                    }
-                    if node.mtime > 0 {
-                        ui.label(format!("Son değiştirilme: {}", format_mtime(node.mtime)));
-                    }
-                });
-            }
         }
     });
 
@@ -2013,31 +1988,6 @@ fn render_flat_node_table(
                         out_file_cmd,
                     );
                 });
-
-                if resp.hovered() {
-                    resp.on_hover_ui(|ui| {
-                        ui.label(RichText::new(arena.name(id)).strong());
-                        ui.label(
-                            RichText::new(&full_path)
-                                .monospace()
-                                .size(11.0)
-                                .color(palette.text_secondary),
-                        );
-                        ui.separator();
-                        ui.label(format!("Diskteki: {}", format_bytes(node.allocated_size)));
-                        ui.label(format!("Mantıksal: {}", format_bytes(node.logical_size)));
-                        if node.mtime > 0 {
-                            ui.label(format!("Değiştirilme: {}", format_mtime(node.mtime)));
-                        }
-                        ui.label(
-                            RichText::new(
-                                "Tıkla: Treemap'te vurgula · Çift tıkla: Dizin Ağacı'nda göster",
-                            )
-                            .size(10.5)
-                            .color(palette.text_muted),
-                        );
-                    });
-                }
             }
         });
 

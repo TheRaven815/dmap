@@ -1,5 +1,6 @@
 //! Modular UI panels for the classic 3-pane WinDirStat / WizTree desktop layout.
 
+pub mod dialog;
 pub mod diff_modal;
 pub mod error_report;
 pub mod ext_panel;
