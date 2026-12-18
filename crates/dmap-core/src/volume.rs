@@ -4,12 +4,17 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 /// Known filesystem types detected during volume discovery.
+///
+/// Names are normalized from both Windows (`GetVolumeInformationW`: `NTFS`, `FAT32`, `exFAT`,
+/// `FAT`, `ReFS`, `UDF`, `CDFS`, ...) and Linux (`/proc/self/mountinfo`: `ntfs3`, `vfat`,
+/// `exfat`, `ext4`, `btrfs`, `fuse.ntfs-3g`, `cifs`, `nfs4`, ...) spellings.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum FileSystemType {
     Ntfs,
     ReFs,
     Fat32,
     ExFat,
+    /// FAT12/FAT16, or a FAT volume whose exact variant is unknown (e.g. Linux `vfat`).
     Fat,
     Smb,
     Ext4,
@@ -18,6 +23,13 @@ pub enum FileSystemType {
     Xfs,
     Zfs,
     Tmpfs,
+    Ext2,
+    Ext3,
+    F2fs,
+    Udf,
+    Iso9660,
+    Nfs,
+    HfsPlus,
     Other(String),
 }
 
@@ -25,41 +37,58 @@ impl FileSystemType {
     /// Parses a filesystem name string (case-insensitive) into [`FileSystemType`].
     pub fn parse(raw: &str) -> Self {
         let trimmed = raw.trim();
-        if trimmed.eq_ignore_ascii_case("ntfs") {
-            Self::Ntfs
-        } else if trimmed.eq_ignore_ascii_case("refs") {
-            Self::ReFs
-        } else if trimmed.eq_ignore_ascii_case("fat32") {
-            Self::Fat32
-        } else if trimmed.eq_ignore_ascii_case("exfat") {
-            Self::ExFat
-        } else if trimmed.eq_ignore_ascii_case("fat") || trimmed.eq_ignore_ascii_case("fat16") {
-            Self::Fat
-        } else if trimmed.eq_ignore_ascii_case("smb")
-            || trimmed.eq_ignore_ascii_case("cifs")
-            || trimmed.eq_ignore_ascii_case("smbfs")
-        {
-            Self::Smb
-        } else if trimmed.eq_ignore_ascii_case("ext4") {
-            Self::Ext4
-        } else if trimmed.eq_ignore_ascii_case("apfs") {
-            Self::Apfs
-        } else if trimmed.eq_ignore_ascii_case("btrfs") {
-            Self::Btrfs
-        } else if trimmed.eq_ignore_ascii_case("xfs") {
-            Self::Xfs
-        } else if trimmed.eq_ignore_ascii_case("zfs") {
-            Self::Zfs
-        } else if trimmed.eq_ignore_ascii_case("tmpfs") {
-            Self::Tmpfs
-        } else {
-            Self::Other(trimmed.to_string())
+        let lower = trimmed.to_ascii_lowercase();
+        // FUSE drivers report `fuse.<driver>` (e.g. `fuse.ntfs-3g`, `fuse.exfat`).
+        let name = lower.strip_prefix("fuse.").unwrap_or(&lower);
+        match name {
+            "ntfs" | "ntfs3" | "ntfs-3g" | "ntfs3g" | "lowntfs-3g" => Self::Ntfs,
+            "refs" => Self::ReFs,
+            "fat32" => Self::Fat32,
+            "exfat" | "exfat-fuse" => Self::ExFat,
+            "fat" | "fat12" | "fat16" | "vfat" | "msdos" | "umsdos" => Self::Fat,
+            "smb" | "smb2" | "smb3" | "cifs" | "smbfs" => Self::Smb,
+            "ext4" | "ext4dev" => Self::Ext4,
+            "ext3" => Self::Ext3,
+            "ext2" => Self::Ext2,
+            "apfs" => Self::Apfs,
+            "btrfs" => Self::Btrfs,
+            "xfs" => Self::Xfs,
+            "zfs" => Self::Zfs,
+            "tmpfs" | "ramfs" => Self::Tmpfs,
+            "f2fs" => Self::F2fs,
+            "udf" => Self::Udf,
+            "iso9660" | "cdfs" => Self::Iso9660,
+            "nfs" | "nfs4" => Self::Nfs,
+            "hfs" | "hfsplus" | "hfs+" => Self::HfsPlus,
+            _ => Self::Other(trimmed.to_string()),
         }
     }
 
     #[inline]
     pub const fn is_ntfs(&self) -> bool {
         matches!(self, Self::Ntfs)
+    }
+
+    /// Returns `true` for the FAT family (FAT12/16/32 and exFAT).
+    #[inline]
+    pub const fn is_fat_family(&self) -> bool {
+        matches!(self, Self::Fat | Self::Fat32 | Self::ExFat)
+    }
+
+    /// Returns `false` for filesystems that cannot contain hard links (FAT family, ISO 9660),
+    /// letting scanners skip per-file link-count queries on them.
+    #[inline]
+    pub const fn supports_hard_links(&self) -> bool {
+        !matches!(
+            self,
+            Self::Fat | Self::Fat32 | Self::ExFat | Self::Iso9660
+        )
+    }
+
+    /// Returns `true` for network filesystems (SMB/CIFS, NFS).
+    #[inline]
+    pub const fn is_network(&self) -> bool {
+        matches!(self, Self::Smb | Self::Nfs)
     }
 }
 
@@ -78,6 +107,13 @@ impl fmt::Display for FileSystemType {
             Self::Xfs => f.write_str("XFS"),
             Self::Zfs => f.write_str("ZFS"),
             Self::Tmpfs => f.write_str("tmpfs"),
+            Self::Ext2 => f.write_str("ext2"),
+            Self::Ext3 => f.write_str("ext3"),
+            Self::F2fs => f.write_str("F2FS"),
+            Self::Udf => f.write_str("UDF"),
+            Self::Iso9660 => f.write_str("ISO 9660"),
+            Self::Nfs => f.write_str("NFS"),
+            Self::HfsPlus => f.write_str("HFS+"),
             Self::Other(s) => f.write_str(s),
         }
     }
@@ -183,5 +219,46 @@ impl VolumeInfo {
             self.mft_eligibility,
             MftEligibility::Eligible | MftEligibility::RequiresElevation
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FileSystemType;
+
+    #[test]
+    fn parses_windows_filesystem_names() {
+        assert_eq!(FileSystemType::parse("NTFS"), FileSystemType::Ntfs);
+        assert_eq!(FileSystemType::parse("FAT32"), FileSystemType::Fat32);
+        assert_eq!(FileSystemType::parse("exFAT"), FileSystemType::ExFat);
+        assert_eq!(FileSystemType::parse("FAT"), FileSystemType::Fat);
+        assert_eq!(FileSystemType::parse("ReFS"), FileSystemType::ReFs);
+        assert_eq!(FileSystemType::parse("UDF"), FileSystemType::Udf);
+        assert_eq!(FileSystemType::parse("CDFS"), FileSystemType::Iso9660);
+    }
+
+    #[test]
+    fn parses_linux_filesystem_names() {
+        assert_eq!(FileSystemType::parse("ntfs3"), FileSystemType::Ntfs);
+        assert_eq!(FileSystemType::parse("fuse.ntfs-3g"), FileSystemType::Ntfs);
+        assert_eq!(FileSystemType::parse("vfat"), FileSystemType::Fat);
+        assert_eq!(FileSystemType::parse("exfat"), FileSystemType::ExFat);
+        assert_eq!(FileSystemType::parse("fuse.exfat"), FileSystemType::ExFat);
+        assert_eq!(FileSystemType::parse("ext3"), FileSystemType::Ext3);
+        assert_eq!(FileSystemType::parse("cifs"), FileSystemType::Smb);
+        assert_eq!(FileSystemType::parse("nfs4"), FileSystemType::Nfs);
+        assert_eq!(
+            FileSystemType::parse("fuse.sshfs"),
+            FileSystemType::Other("fuse.sshfs".into())
+        );
+    }
+
+    #[test]
+    fn fat_family_has_no_hard_links() {
+        assert!(!FileSystemType::Fat32.supports_hard_links());
+        assert!(!FileSystemType::ExFat.supports_hard_links());
+        assert!(!FileSystemType::Fat.supports_hard_links());
+        assert!(FileSystemType::Ntfs.supports_hard_links());
+        assert!(FileSystemType::Ext4.supports_hard_links());
     }
 }

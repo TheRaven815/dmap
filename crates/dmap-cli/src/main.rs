@@ -23,6 +23,9 @@ use dmap_core::{
 use dmap_scanner::{ScanEngineKind, ScanOptions, discover_volumes, is_elevated, scan_path};
 use serde::Serialize;
 
+/// Trailing marker appended to directory names in table output (`dir\` on Windows, `dir/` elsewhere).
+const DIR_SUFFIX: &str = if cfg!(windows) { "\\" } else { "/" };
+
 const EXIT_OK: i32 = 0;
 const EXIT_ERR: i32 = 1;
 const EXIT_USAGE: i32 = 2;
@@ -146,6 +149,7 @@ fn print_help() {
     println!("  --save-snapshot <FILE.dmap>   Save compressed binary snapshot after scan");
     println!("  --no-hardlink-dedup           Disable hard-link dedup in fallback mode");
     println!("  --space-nodes                 Include [Free Space] and [Unknown / Reserved]");
+    println!("  --cross-mounts                Descend into other filesystems mounted below target (Linux)");
     println!("  --threads <N>                 Override worker thread count");
     println!("  --warn-size <SIZE>            Exit 10 (WARN) if scanned total >= SIZE (e.g. 50GB)");
     println!("  --crit-size <SIZE>            Exit 11 (CRIT) if scanned total >= SIZE (e.g. 100GB)");
@@ -561,6 +565,7 @@ fn run_scan(args: &[String]) -> i32 {
             "--logical" => options.sort_metric = SizeMetric::Logical,
             "--no-hardlink-dedup" => options.deduplicate_hard_links = false,
             "--space-nodes" => options.include_space_nodes = true,
+            "--cross-mounts" => options.cross_mount_points = true,
             "--no-color" => no_color = true,
             "--quiet" | "-q" => quiet = true,
             arg if !arg.starts_with('-') && target.is_none() => {
@@ -1047,7 +1052,7 @@ fn run_diff(args: &[String]) -> i32 {
                 } else {
                     (ansi.dim(&status_str), ansi.dim(&delta_str))
                 };
-                let suffix = if entry.is_dir { "\\" } else { "" };
+                let suffix = if entry.is_dir { DIR_SUFFIX } else { "" };
                 writeln!(
                     w,
                     "{} {} {:>12} {:>12}  {}{}",
@@ -1279,7 +1284,7 @@ fn emit_tree_output(
                     let val = metric.node_size(node);
                     let pct = (val as f64 / denom as f64) * 100.0;
                     let items = node.file_count as u64 + node.dir_count as u64;
-                    let suffix = if node.is_dir() { "\\" } else { "" };
+                    let suffix = if node.is_dir() { DIR_SUFFIX } else { "" };
                     let name_disp = format!("{}{suffix}", arena.name(child_id));
                     let name_styled = if node.is_dir() {
                         ansi.cyan(&name_disp)

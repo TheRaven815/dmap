@@ -1328,7 +1328,11 @@ mod tests {
         // Recomputed path of spliced grandchild is intact!
         let spliced_sub = arena.children(dir_a)[0];
         let spliced_zip = arena.children(spliced_sub)[0];
-        assert_eq!(arena.full_path_string(spliced_zip), "C:\\Alpha\\Sub\\new.zip");
+        let sep = std::path::MAIN_SEPARATOR;
+        assert_eq!(
+            arena.full_path_string(spliced_zip),
+            format!("C:\\Alpha{sep}Sub{sep}new.zip")
+        );
 
         let ext_stats = arena.recompute_ext_stats(SizeMetric::Allocated);
         assert_eq!(ext_stats.len(), 2);

@@ -71,6 +71,23 @@ neyin büyüdüğünü (`+GB`) ve küçüldüğünü (`-GB`) gör.
 </tr>
 </table>
 
+## 💽 Desteklenen dosya sistemleri ve platformlar
+
+| Dosya sistemi | Windows | Linux | Motor |
+|---|---|---|---|
+| NTFS | ✅ | ✅ (`ntfs3`, `ntfs-3g`) | Windows'ta Yönetici olarak `$MFT`, aksi halde paralel tarayıcı |
+| exFAT · FAT32 · FAT12/16 | ✅ | ✅ (`exfat`, `vfat`) | Paralel tarayıcı (FAT'ta hard link olmadığından bu kontrol atlanır) |
+| ReFS · UDF · CDFS | ✅ | ✅ (`udf`, `iso9660`) | Paralel tarayıcı |
+| ext2/3/4 · Btrfs · XFS · F2FS · ZFS | — | ✅ | Paralel tarayıcı |
+| SMB/CIFS · NFS paylaşımları | ✅ | ✅ | Paralel tarayıcı (daha az iş parçacığı) |
+
+Linux'ta bağlama noktaları `/proc/self/mountinfo` üzerinden okunur; etiketler ve `fuseblk`
+birimlerinin (ntfs-3g, exfat-fuse) gerçek türü udev'den alınır, USB/SD kartlar *Removable*
+olarak gösterilir. Windows'taki gibi (bağlı klasörler hiçbir zaman takip edilmez) tarama tek
+bir dosya sisteminde kalır: hedefin altındaki diğer bağlama noktaları ve çekirdek sahte dosya
+sistemleri (`/proc`, `/sys`, `/dev`) atlanır. Diğer bağlı dosya sistemlerine de inmek için
+`--cross-mounts` kullanın.
+
 ## 🖼️ Ekran görüntüsü
 
 <div align="center">
@@ -185,6 +202,7 @@ dmap-cli diff once.dmap sonra.dmap --warn-growth 5GB
 | `--unit <iec\|si\|win>` | Boyut birimi: IEC 1024 (varsayılan), SI 1000, Windows 1024 |
 | `--save-snapshot <DOSYA.dmap>` | Taramadan sonra sıkıştırılmış anlık görüntü kaydet |
 | `--space-nodes` | `[Free Space]` ve `[Unknown / Reserved]` öğelerini ekle |
+| `--cross-mounts` | Linux: hedefin altına bağlı diğer dosya sistemlerine de in |
 | `--threads <N>` | İş parçacığı sayısı |
 | `--no-hardlink-dedup` | Hard link'leri birden fazla say (yedek motor) |
 | `--include-files` | `diff`: dosya düzeyindeki değişiklikleri de listele |
@@ -216,7 +234,7 @@ dmap-cli diff once.dmap sonra.dmap --warn-growth 5GB
 | <kbd>Shift</kbd> + <kbd>Delete</kbd> | Kalıcı olarak sil |
 | <kbd>Ctrl</kbd> + <kbd>C</kbd> | Yolu kopyala |
 | <kbd>Ctrl</kbd> + <kbd>R</kbd> | Sadece seçili klasörü yeniden tara |
-| <kbd>Alt</kbd> + <kbd>Enter</kbd> | Windows dosya özellikleri |
+| <kbd>Alt</kbd> + <kbd>Enter</kbd> | Dosya özellikleri (Windows Gezgini / Linux dosya yöneticisi) |
 | <kbd>Esc</kbd> | Pencereyi kapat |
 
 ## 📊 Performans

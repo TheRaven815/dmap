@@ -211,6 +211,7 @@ fn cancellation_aborts_cleanly_and_releases_handles() {
 }
 
 #[test]
+#[allow(clippy::needless_return)] // the trailing block is Windows-only
 fn forced_mft_without_elevation_reports_elevation_required() {
     if is_elevated() {
         // When running as Administrator, forcing MFT on the current volume root should succeed!

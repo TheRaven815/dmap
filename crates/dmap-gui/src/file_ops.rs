@@ -418,16 +418,120 @@ pub fn reveal_in_explorer(path: &Path) -> Result<(), String> {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let dir = if path.is_dir() {
-            path
-        } else {
-            path.parent().unwrap_or(path)
-        };
-        Command::new("xdg-open")
-            .arg(dir)
-            .spawn()
+        // Try the freedesktop `FileManager1.ShowItems` D-Bus call first (Nautilus, Dolphin,
+        // Nemo, Caja, Thunar...), which opens the parent folder with the item selected. It is
+        // done on a helper thread so a slow file-manager activation never blocks the UI.
+        let owned = path.to_path_buf();
+        thread::Builder::new()
+            .name("dmap-reveal".to_string())
+            .spawn(move || {
+                if !linux_desktop::file_manager_call("ShowItems", &owned) {
+                    let dir = if owned.is_dir() {
+                        owned.as_path()
+                    } else {
+                        owned.parent().unwrap_or(&owned)
+                    };
+                    if let Err(e) = Command::new("xdg-open").arg(dir).status() {
+                        warn!(error = %e, "xdg-open failed");
+                    }
+                }
+            })
             .map(|_| ())
             .map_err(|e| format!("Dosya yöneticisi açılamadı: {e}"))
+    }
+}
+
+/// Freedesktop (Linux/BSD desktop) integration helpers: `file://` URIs, D-Bus file manager
+/// calls and Trash support via the common desktop CLI tools.
+#[cfg(all(unix, not(target_os = "macos")))]
+mod linux_desktop {
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    /// Builds a percent-encoded `file://` URI (commas are encoded too, because `dbus-send`
+    /// splits `array:string:` values on them).
+    pub(super) fn file_uri(path: &Path) -> String {
+        let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        let mut uri = String::from("file://");
+        for &b in abs.as_os_str().as_bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~') {
+                uri.push(b as char);
+            } else {
+                uri.push_str(&format!("%{b:02X}"));
+            }
+        }
+        uri
+    }
+
+    /// Calls `org.freedesktop.FileManager1.<method>` (`ShowItems` / `ShowItemProperties`).
+    /// Returns `true` when a file manager answered the call successfully.
+    pub(super) fn file_manager_call(method: &str, path: &Path) -> bool {
+        Command::new("dbus-send")
+            .args([
+                "--session",
+                "--print-reply",
+                "--reply-timeout=4000",
+                "--dest=org.freedesktop.FileManager1",
+                "/org/freedesktop/FileManager1",
+            ])
+            .arg(format!("org.freedesktop.FileManager1.{method}"))
+            .arg(format!("array:string:{}", file_uri(path)))
+            .arg("string:")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    /// Moves `path` to the freedesktop Trash using whichever desktop tool is installed:
+    /// `gio trash` (GNOME/GTK, most distros), `kioclient` (KDE) or `trash-put` (trash-cli).
+    pub(super) fn move_to_trash(path: &Path) -> Result<(), String> {
+        let attempts: [(&str, &[&str], bool); 4] = [
+            ("gio", &["trash", "--"], false),
+            ("kioclient6", &["move"], true),
+            ("kioclient5", &["move"], true),
+            ("trash-put", &["--"], false),
+        ];
+        let mut last_failure: Option<String> = None;
+        for (program, args, kio_style) in attempts {
+            let mut cmd = Command::new(program);
+            cmd.args(args).arg(path);
+            if kio_style {
+                cmd.arg("trash:/");
+            }
+            match cmd.stdout(Stdio::null()).stderr(Stdio::piped()).output() {
+                Ok(out) if out.status.success() && !path.exists() => return Ok(()),
+                Ok(out) => {
+                    let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    last_failure = Some(if msg.is_empty() {
+                        format!("{program} başarısız oldu ({})", out.status)
+                    } else {
+                        format!("{program}: {msg}")
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => last_failure = Some(format!("{program}: {e}")),
+            }
+        }
+        Err(match last_failure {
+            Some(reason) => format!("Çöp Kutusu'na taşınamadı: {reason}"),
+            None => "Çöp Kutusu aracı bulunamadı (gio, kioclient veya trash-put gerekli); \
+                     Kalıcı Silme kullanın."
+                .to_string(),
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::file_uri;
+        use std::path::Path;
+
+        #[test]
+        fn encodes_file_uris() {
+            assert_eq!(file_uri(Path::new("/home/u/a b,c")), "file:///home/u/a%20b%2Cc");
+            assert_eq!(file_uri(Path::new("/tmp/ç")), "file:///tmp/%C3%A7");
+        }
     }
 }
 
@@ -479,7 +583,25 @@ pub fn open_terminal_in_dir(path: &Path, is_dir: bool) -> Result<(), String> {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        for term in ["x-terminal-emulator", "gnome-terminal", "konsole", "xterm"] {
+        // Honour the user's `$TERMINAL` first, then common desktop terminals.
+        let user_term = std::env::var("TERMINAL").ok().filter(|t| !t.trim().is_empty());
+        let candidates = user_term.iter().map(String::as_str).chain([
+            "x-terminal-emulator",
+            "kgx",
+            "ptyxis",
+            "gnome-terminal",
+            "konsole",
+            "xfce4-terminal",
+            "mate-terminal",
+            "lxterminal",
+            "tilix",
+            "alacritty",
+            "kitty",
+            "wezterm",
+            "foot",
+            "xterm",
+        ]);
+        for term in candidates {
             if Command::new(term).current_dir(dir).spawn().is_ok() {
                 return Ok(());
             }
@@ -518,10 +640,20 @@ pub fn show_properties_dialog(path: &Path) -> Result<(), String> {
             Err(format!("Özellikler penceresi açılamadı: {err}"))
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if linux_desktop::file_manager_call("ShowItemProperties", path) {
+            Ok(())
+        } else {
+            Err("Dosya yöneticisi Özellikler penceresini açamadı \
+                 (org.freedesktop.FileManager1 desteklenmiyor olabilir)."
+                .to_string())
+        }
+    }
+    #[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
     {
         let _ = path;
-        Err("Yerel Özellikler penceresi şu anda yalnızca Windows üzerinde desteklenir.".to_string())
+        Err("Yerel Özellikler penceresi bu platformda desteklenmiyor.".to_string())
     }
 }
 
@@ -570,7 +702,27 @@ pub fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
             Err(describe_shfileop_error(code))
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        linux_desktop::move_to_trash(path)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Finder's "delete" moves to the user's Trash.
+        let script = format!(
+            "tell application \"Finder\" to delete POSIX file \"{}\"",
+            path.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"")
+        );
+        match Command::new("osascript").arg("-e").arg(script).output() {
+            Ok(out) if out.status.success() => Ok(()),
+            Ok(out) => Err(format!(
+                "Çöp Kutusu'na taşınamadı: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )),
+            Err(e) => Err(format!("Çöp Kutusu'na taşınamadı: {e}")),
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         let _ = path;
         Err("Bu platformda Geri Dönüşüm Kutusu desteği etkin değil; Kalıcı Silme kullanın."

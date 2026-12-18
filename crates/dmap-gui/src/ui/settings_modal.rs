@@ -1488,7 +1488,7 @@ fn render_system_tab(
             ("Ctrl + R", "Seçili klasörün alt ağacını hızlı yenile"),
             ("Ctrl + C", "Seçili öğelerin tam yolunu panoya kopyala"),
             ("Shift + Enter", "Seçili klasöre odaklan (Zoom-In)"),
-            ("Alt + Enter", "Windows Özellikler penceresini aç"),
+            ("Alt + Enter", "Dosyanın Özellikler penceresini aç"),
             ("Delete / Shift+Del", "Geri Dönüşüm Kutusu'na taşı / kalıcı olarak sil"),
         ];
 

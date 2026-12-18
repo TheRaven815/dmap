@@ -185,9 +185,10 @@ fn parse_find_data(
         return None;
     }
 
-    let name = OsString::from_wide(name_slice)
-        .to_string_lossy()
-        .into_owned();
+    // Keep the exact OS name for building child paths: NTFS allows unpaired UTF-16 surrogates,
+    // which a lossy display string would turn into U+FFFD (making the path unopenable).
+    let os_name = OsString::from_wide(name_slice);
+    let name = os_name.to_string_lossy().into_owned();
 
     let attrs = data.dwFileAttributes;
     let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
@@ -229,7 +230,7 @@ fn parse_find_data(
     let mtime = filetime_to_unix_secs(ft);
 
     if is_dir {
-        let child_path = parent_dir.join(&name);
+        let child_path = parent_dir.join(&os_name);
         return Some(DirEntryInfo {
             name,
             full_path: Some(child_path),
@@ -252,7 +253,7 @@ fn parse_find_data(
         0
     } else if needs_exact_alloc {
         let wide = child_extended_wide
-            .get_or_insert_with(|| make_extended_wide_path(&parent_dir.join(&name)));
+            .get_or_insert_with(|| make_extended_wide_path(&parent_dir.join(&os_name)));
         match query_compressed_file_size(wide) {
             Some(sz) => sz,
             None if is_cloud => 0,
@@ -268,7 +269,7 @@ fn parse_find_data(
         && !is_cloud
     {
         let wide = child_extended_wide
-            .get_or_insert_with(|| make_extended_wide_path(&parent_dir.join(&name)));
+            .get_or_insert_with(|| make_extended_wide_path(&parent_dir.join(&os_name)));
         query_hard_link_key(wide)
     } else {
         None
@@ -338,48 +339,61 @@ fn align_to_cluster(size: u64, cluster_size: u64) -> u64 {
 }
 
 fn make_extended_search_pattern(dir: &Path) -> Vec<u16> {
-    let mut path = to_extended_path_string(dir);
-    if !path.ends_with('\\') {
-        path.push('\\');
+    let mut wide = to_extended_wide(dir);
+    if wide.last() != Some(&(b'\\' as u16)) {
+        wide.push(b'\\' as u16);
     }
-    path.push('*');
-    let mut wide: Vec<u16> = OsString::from(path).encode_wide().collect();
+    wide.push(b'*' as u16);
     wide.push(0);
     wide
 }
 
 fn make_extended_wide_path(path: &Path) -> Vec<u16> {
-    let s = to_extended_path_string(path);
-    let mut wide: Vec<u16> = OsString::from(s).encode_wide().collect();
+    let mut wide = to_extended_wide(path);
     wide.push(0);
     wide
 }
 
-fn to_extended_path_string(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    if raw.starts_with(r"\\?\") {
-        return raw.into_owned();
+/// Converts `path` to an extended-length (`\\?\` / `\\?\UNC\`) UTF-16 path without a NUL.
+///
+/// Works on raw UTF-16 end to end so names that are not valid Unicode survive unchanged.
+fn to_extended_wide(path: &Path) -> Vec<u16> {
+    const EXT: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if raw.starts_with(&EXT) {
+        return raw;
     }
 
     // Resolve `.` / `..` / relative paths via GetFullPathNameW without following symlinks,
     // because Win32 `\\?\` extended paths disable kernel path normalization.
-    let full = resolve_win32_full_path(path).unwrap_or_else(|| raw.replace('/', "\\"));
+    let full = resolve_win32_full_path(&raw).unwrap_or_else(|| {
+        raw.iter()
+            .map(|&c| if c == b'/' as u16 { b'\\' as u16 } else { c })
+            .collect()
+    });
 
-    if full.starts_with(r"\\?\") {
-        full
-    } else if let Some(unc) = full.strip_prefix(r"\\") {
-        format!(r"\\?\UNC\{unc}")
-    } else {
-        format!(r"\\?\{full}")
+    if full.starts_with(&EXT) {
+        return full;
     }
+    let mut out: Vec<u16> = Vec::with_capacity(full.len() + 8);
+    if full.starts_with(&[b'\\' as u16, b'\\' as u16]) {
+        out.extend(r"\\?\UNC\".encode_utf16());
+        out.extend_from_slice(&full[2..]);
+    } else {
+        out.extend_from_slice(&EXT);
+        out.extend_from_slice(&full);
+    }
+    out
 }
 
-fn resolve_win32_full_path(path: &Path) -> Option<String> {
-    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+fn resolve_win32_full_path(raw: &[u16]) -> Option<Vec<u16>> {
+    let mut wide: Vec<u16> = raw.to_vec();
     wide.push(0);
 
     // SAFETY: Query required buffer length first.
-    let needed = unsafe { GetFullPathNameW(wide.as_ptr(), 0, std::ptr::null_mut(), std::ptr::null_mut()) };
+    let needed = unsafe {
+        GetFullPathNameW(wide.as_ptr(), 0, std::ptr::null_mut(), std::ptr::null_mut())
+    };
     if needed == 0 {
         return None;
     }
@@ -397,9 +411,36 @@ fn resolve_win32_full_path(path: &Path) -> Option<String> {
     if written == 0 || (written as usize) > buf.len() {
         return None;
     }
-    Some(
-        OsString::from_wide(&buf[..written as usize])
-            .to_string_lossy()
-            .into_owned(),
-    )
+    buf.truncate(written as usize);
+    Some(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(w: &[u16]) -> String {
+        String::from_utf16_lossy(w)
+    }
+
+    #[test]
+    fn builds_extended_paths() {
+        assert_eq!(s(&to_extended_wide(Path::new(r"C:\Data\x"))), r"\\?\C:\Data\x");
+        assert_eq!(
+            s(&to_extended_wide(Path::new(r"\\server\share\dir"))),
+            r"\\?\UNC\server\share\dir"
+        );
+        assert_eq!(s(&to_extended_wide(Path::new(r"\\?\D:\a"))), r"\\?\D:\a");
+        let pat = make_extended_search_pattern(Path::new(r"E:\"));
+        assert_eq!(s(&pat[..pat.len() - 1]), r"\\?\E:\*");
+    }
+
+    #[test]
+    fn preserves_unpaired_surrogates() {
+        use std::os::windows::ffi::OsStringExt;
+        let name: Vec<u16> = vec![b'a' as u16, 0xD800, b'b' as u16];
+        let path = Path::new(r"C:\t").join(OsString::from_wide(&name));
+        let wide = to_extended_wide(&path);
+        assert!(wide.windows(3).any(|w| w == name.as_slice()));
+    }
 }

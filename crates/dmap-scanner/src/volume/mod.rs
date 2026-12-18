@@ -10,6 +10,9 @@ mod windows;
 #[cfg(unix)]
 mod unix;
 
+#[cfg(target_os = "linux")]
+pub(crate) use unix::linux::{is_pseudo_fs, read_mount_table};
+
 /// Returns `true` if the current process has elevated/administrator privileges.
 pub fn is_elevated() -> bool {
     #[cfg(windows)]

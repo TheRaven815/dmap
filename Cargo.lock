@@ -917,7 +917,7 @@ dependencies = [
 
 [[package]]
 name = "dmap-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dmap-core",
  "dmap-scanner",
@@ -928,7 +928,7 @@ dependencies = [
 
 [[package]]
 name = "dmap-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bitflags 2.13.2",
  "criterion",
@@ -947,7 +947,7 @@ dependencies = [
 
 [[package]]
 name = "dmap-gui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dmap-core",
  "dmap-scanner",
@@ -965,7 +965,7 @@ dependencies = [
 
 [[package]]
 name = "dmap-scanner"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "criterion",
  "dmap-core",
@@ -977,7 +977,7 @@ dependencies = [
 
 [[package]]
 name = "dmap-treemap"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "criterion",
  "dmap-core",

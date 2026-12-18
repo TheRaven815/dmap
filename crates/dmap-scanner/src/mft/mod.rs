@@ -11,15 +11,23 @@ pub mod tree_builder;
 mod reader_windows;
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+#[cfg(windows)]
+use std::sync::atomic::Ordering;
 
-use dmap_core::{DmapError, ExcludeMatcher, Result, VolumeInfo};
+use dmap_core::{DmapError, Result, VolumeInfo};
+#[cfg(windows)]
+use dmap_core::ExcludeMatcher;
 
+#[cfg(windows)]
 use crate::engine::{
-    ScanEngineKind, ScanOptions, ScanResult, ScanSummary, relative_components_from_volume,
+    ScanEngineKind, ScanSummary, relative_components_from_volume,
     strip_extended_prefix,
 };
-use crate::progress::{ProgressTracker, ScanPhase};
+use crate::engine::{ScanOptions, ScanResult};
+use crate::progress::ProgressTracker;
+#[cfg(windows)]
+use crate::progress::ScanPhase;
 
 /// Executes a raw NTFS `$MFT` scan for `target`.
 pub(crate) fn scan_ntfs_mft(

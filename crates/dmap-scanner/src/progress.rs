@@ -155,6 +155,7 @@ impl ProgressTracker {
     }
 
     #[inline]
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn set_mft_total(&self, total: u64) {
         self.mft_records_total.store(total, Ordering::Relaxed);
     }
@@ -252,6 +253,7 @@ impl ProgressTracker {
     }
 
     #[inline]
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn add_mft_batch(
         &self,
         records: u64,

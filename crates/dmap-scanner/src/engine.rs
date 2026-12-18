@@ -79,6 +79,10 @@ pub struct ScanOptions {
     pub progress_interval: Duration,
     /// Optional folder/file exclusion patterns (exact names, globs like `*.tmp`, or path prefixes).
     pub exclude_patterns: Vec<String>,
+    /// Descend into other filesystems mounted below the scan target (Linux/Unix only, default:
+    /// `false`, like `du -x`). Kernel pseudo filesystems (`/proc`, `/sys`, `/dev`, ...) are
+    /// never descended. On Windows, mounted folders are reparse points and are never followed.
+    pub cross_mount_points: bool,
 }
 
 impl Default for ScanOptions {
@@ -95,6 +99,7 @@ impl Default for ScanOptions {
             mft_chunk_size: 4 * 1024 * 1024,
             progress_interval: Duration::from_millis(50),
             exclude_patterns: Vec::new(),
+            cross_mount_points: false,
         }
     }
 }

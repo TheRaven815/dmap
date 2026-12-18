@@ -594,6 +594,10 @@ mod tests {
         arena.rebuild_children_index();
         assert_eq!(arena.children(root), &[parent]);
         assert_eq!(arena.children(parent), &[child]);
-        assert_eq!(arena.full_path_string(child), "C:\\Deferred\\late_parent.bin");
+        let sep = std::path::MAIN_SEPARATOR;
+        assert_eq!(
+            arena.full_path_string(child),
+            format!("C:\\Deferred{sep}late_parent.bin")
+        );
     }
 }

@@ -151,11 +151,17 @@ pub(crate) fn scan_fallback(
         .unwrap_or(4096);
 
     let thread_count = choose_thread_count(volume, options.max_threads);
+    // FAT12/16/32 and exFAT cannot hold hard links: skip the per-file handle open used to read
+    // link counts on Windows (a large speedup on USB sticks and SD cards).
+    let dedup_hard_links = options.deduplicate_hard_links
+        && volume.is_none_or(|v| v.fs_type.supports_hard_links());
+    let mount_boundaries = collect_mount_boundaries(target, options.cross_mount_points);
     debug!(
         target = %target.display(),
         thread_count,
         cluster_size,
-        dedup_hardlinks = options.deduplicate_hard_links,
+        dedup_hardlinks = dedup_hard_links,
+        mount_boundaries = mount_boundaries.len(),
         "starting parallel fallback walk"
     );
 
@@ -180,8 +186,9 @@ pub(crate) fn scan_fallback(
         for _ in 0..thread_count {
             let wq = &work_queue;
             let next_id = &next_dir_id;
-            let dedup_hl = options.deduplicate_hard_links;
+            let dedup_hl = dedup_hard_links;
             let matcher = &exclude_matcher;
+            let boundaries = &mount_boundaries;
 
             handles.push(scope.spawn(move || {
                 let mut local_nodes: Vec<RawWalkNode> = Vec::with_capacity(4096);
@@ -217,7 +224,15 @@ pub(crate) fn scan_fallback(
                                     Vec::new()
                                 };
 
-                                for entry in entries {
+                                for mut entry in entries {
+                                    // Another filesystem mounted here: show the mount point but
+                                    // never descend (same as Windows mounted-folder reparse points).
+                                    if !boundaries.is_empty()
+                                        && entry.full_path.as_ref().is_some_and(|p| boundaries.contains(p))
+                                    {
+                                        entry.flags |= NodeFlags::REPARSE_POINT;
+                                    }
+
                                     if !matcher.is_empty() {
                                         let candidate_path = entry
                                             .full_path
@@ -531,6 +546,45 @@ fn read_dir_platform(
     {
         let _ = (dir_path, cluster_size, deduplicate_hard_links);
         Ok(Vec::new())
+    }
+}
+
+/// Paths of other filesystems mounted strictly below `target`, expressed the way the walker
+/// builds child paths (`target.join(relative)`), so they can be matched without syscalls.
+///
+/// With `cross_mount_points == false` every foreign mount is a boundary (like `du -x`);
+/// otherwise only kernel pseudo filesystems (`proc`, `sysfs`, `devtmpfs`, ...) are, so scanning
+/// `/` never wanders into `/proc/kcore` or `/sys`.
+fn collect_mount_boundaries(target: &Path, cross_mount_points: bool) -> FxHashSet<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut set = FxHashSet::default();
+        let Ok(canonical) = std::fs::canonicalize(target) else {
+            return set;
+        };
+        for entry in crate::volume::read_mount_table() {
+            if cross_mount_points
+                && !crate::volume::is_pseudo_fs(&entry.fs_type)
+                && !["/proc", "/sys", "/dev"]
+                    .iter()
+                    .any(|p| entry.mount_point.starts_with(p))
+            {
+                continue;
+            }
+            let Ok(rel) = entry.mount_point.strip_prefix(&canonical) else {
+                continue;
+            };
+            if rel.as_os_str().is_empty() {
+                continue;
+            }
+            set.insert(target.join(rel));
+        }
+        set
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (target, cross_mount_points);
+        FxHashSet::default()
     }
 }
 

@@ -11,6 +11,7 @@ use std::path::Path;
 ///
 /// In particular, trailing backslashes (such as `C:\`) must be doubled before the closing quote
 /// so they do not escape the closing `"`.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn quote_windows_arg(arg: &str) -> String {
     if !arg.is_empty()
         && !arg

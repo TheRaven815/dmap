@@ -1,7 +1,7 @@
 # Winget package manifest template for dmap (Portable + InnoSetup)
 # Reference schema: https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
 PackageIdentifier: RavenCorp.dmap
-PackageVersion: 0.1.0
+PackageVersion: 0.1.1
 PackageLocale: en-US
 Publisher: RavenCorp
 PublisherUrl: https://github.com/TheRaven815
@@ -27,7 +27,7 @@ Installers:
         PortableCommandAlias: dmap
       - RelativeFilePath: dmap-cli.exe
         PortableCommandAlias: dmap-cli
-    InstallerUrl: https://github.com/TheRaven815/dmap/releases/download/v0.1.0/dmap-0.1.0-x86_64-pc-windows-msvc-portable.zip
+    InstallerUrl: https://github.com/TheRaven815/dmap/releases/download/v0.1.1/dmap-0.1.1-x86_64-pc-windows-msvc-portable.zip
     InstallerSha256: REPLACE_WITH_SHA256_FROM_BUILD_PORTABLE_PS1
 ManifestType: singleton
 ManifestVersion: 1.6.0

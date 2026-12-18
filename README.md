@@ -71,6 +71,22 @@ what grew (`+GB`) and what shrank (`-GB`).
 </tr>
 </table>
 
+## 💽 Supported file systems & platforms
+
+| File system | Windows | Linux | Engine |
+|---|---|---|---|
+| NTFS | ✅ | ✅ (`ntfs3`, `ntfs-3g`) | `$MFT` on Windows as Administrator, otherwise parallel walker |
+| exFAT · FAT32 · FAT12/16 | ✅ | ✅ (`exfat`, `vfat`) | Parallel walker (hard-link checks skipped — FAT has none) |
+| ReFS · UDF · CDFS | ✅ | ✅ (`udf`, `iso9660`) | Parallel walker |
+| ext2/3/4 · Btrfs · XFS · F2FS · ZFS | — | ✅ | Parallel walker |
+| SMB/CIFS · NFS shares | ✅ | ✅ | Parallel walker (fewer threads) |
+
+On Linux, mounts are read from `/proc/self/mountinfo`; labels and the real type of `fuseblk`
+volumes (ntfs-3g, exfat-fuse) come from udev, and USB/SD media are shown as *Removable*.
+Like Windows (where mounted folders are never followed), a scan stays on one file system:
+other mounts below the target and kernel pseudo file systems (`/proc`, `/sys`, `/dev`) are
+skipped. Use `--cross-mounts` to descend into other mounted file systems.
+
 ## 🖼️ Screenshot
 
 <div align="center">
@@ -185,6 +201,7 @@ dmap-cli diff before.dmap after.dmap --warn-growth 5GB
 | `--unit <iec\|si\|win>` | Size units: IEC 1024 (default), SI 1000, Windows 1024 |
 | `--save-snapshot <FILE.dmap>` | Save a compressed snapshot after the scan |
 | `--space-nodes` | Include `[Free Space]` and `[Unknown / Reserved]` |
+| `--cross-mounts` | Linux: also descend into other file systems mounted below the target |
 | `--threads <N>` | Number of worker threads |
 | `--no-hardlink-dedup` | Count hard links more than once (fallback engine) |
 | `--include-files` | `diff`: also list file-level changes |
@@ -216,7 +233,7 @@ dmap-cli diff before.dmap after.dmap --warn-growth 5GB
 | <kbd>Shift</kbd> + <kbd>Delete</kbd> | Delete permanently |
 | <kbd>Ctrl</kbd> + <kbd>C</kbd> | Copy path |
 | <kbd>Ctrl</kbd> + <kbd>R</kbd> | Rescan selected folder only |
-| <kbd>Alt</kbd> + <kbd>Enter</kbd> | Windows file properties |
+| <kbd>Alt</kbd> + <kbd>Enter</kbd> | File properties (Windows Explorer / Linux file manager) |
 | <kbd>Esc</kbd> | Close dialog |
 
 ## 📊 Performance

@@ -1,4 +1,4 @@
-//! Unix (Linux/macOS) parallel directory enumerator using `read_dir` + `symlink_metadata`
+//! Unix (Linux/macOS) parallel directory enumerator using `read_dir` + `DirEntry::metadata` (lstat)
 //! (`st_blocks * 512` allocated size, symlink loop protection, and `(st_dev, st_ino)` hard-link keys).
 
 use std::os::unix::fs::MetadataExt;
@@ -27,11 +27,11 @@ pub(crate) fn read_directory_entries(
         let Ok(entry) = item else {
             continue;
         };
-        let child_path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
 
-        // Always use symlink_metadata (lstat) so symlinks are never followed.
-        let Ok(meta) = std::fs::symlink_metadata(&child_path) else {
+        // `DirEntry::metadata` is an `fstatat(dirfd, name, AT_SYMLINK_NOFOLLOW)`: symlinks are
+        // never followed and no full path has to be resolved per entry.
+        let Ok(meta) = entry.metadata() else {
             continue;
         };
 
@@ -55,7 +55,7 @@ pub(crate) fn read_directory_entries(
         if is_dir && !is_symlink {
             entries.push(DirEntryInfo {
                 name,
-                full_path: Some(child_path),
+                full_path: Some(entry.path()),
                 logical_size: 0,
                 allocated_size: 0,
                 mtime,
@@ -65,7 +65,9 @@ pub(crate) fn read_directory_entries(
             continue;
         }
 
-        let logical_size = meta.len();
+        // A symlink's `st_size` is the length of its target path, not data: count it as 0 like
+        // Windows junctions/symlinks (its real disk usage, if any, stays in `st_blocks`).
+        let logical_size = if is_symlink { 0 } else { meta.len() };
         let allocated_size = meta.blocks().saturating_mul(512);
         if allocated_size < logical_size && logical_size > 0 && !is_symlink {
             flags |= NodeFlags::SPARSE;
