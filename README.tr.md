@@ -80,6 +80,20 @@ neyin büyüdüğünü (`+GB`) ve küçüldüğünü (`-GB`) gör.
 
 ## 📦 Kurulum
 
+### İndirme
+
+Son sürümü [Releases sayfasından](https://github.com/TheRaven815/dmap/releases/latest) indirin:
+
+| Dosya | Nedir |
+|---|---|
+| `dmap-<sürüm>-x64-setup.exe` | Kurulum dosyası (Başlat menüsü, isteğe bağlı Gezgin sağ tık menüsü ve PATH) |
+| `dmap-<sürüm>-x86_64-pc-windows-msvc-portable.zip` | Kurulum gerektirmeyen taşınabilir ZIP |
+| `SHA256SUMS.txt` | Yukarıdaki dosyaların özetleri |
+
+Masaüstü uygulaması açılışta GitHub'da yeni sürüm olup olmadığına bakar ve varsa bir bildirim
+şeridi gösterir. Bunu **Ayarlar → Sistem** altından kapatabilir ya da elle denetleyebilirsiniz.
+Komut satırından: `dmap-cli update`.
+
 ### Kaynaktan derleme
 
 [Rust](https://rustup.rs/) **1.95 veya üstü** gerekir.
@@ -100,8 +114,8 @@ Programlar `target\release\` klasörüne çıkar:
 ### Taşınabilir ZIP / kurulum dosyası
 
 ```powershell
-# dist\ klasörüne taşınabilir ZIP + SHA-256 özetleri
-.\packaging\build-portable.ps1 -Version 0.1.0
+# dist\ klasörüne taşınabilir ZIP + SHA-256 özetleri (sürüm Cargo.toml'dan alınır)
+.\packaging\build-portable.ps1
 ```
 
 Ayrıca bir [Inno Setup](https://jrsoftware.org/isinfo.php) betiği (`packaging/dmap.iss`) ve
@@ -257,6 +271,21 @@ cargo clippy --workspace --all-targets -- -D warnings   # sıkı lint kontrolü
 cargo bench --workspace                                 # Criterion ölçümleri
 cargo run --release -p dmap-core --example mem_profile  # bellek profili
 ```
+
+### Sürüm yayınlama
+
+Sürümler GitHub Actions ile derlenir ([`.github/workflows/release.yml`](.github/workflows/release.yml)).
+Kök `Cargo.toml` içindeki `version` değerini artırın, commit'leyin ve bir tag gönderin:
+
+```powershell
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+Workflow testleri çalıştırır, Windows üzerinde taşınabilir ZIP'i ve kurulum dosyasını
+derler, bunları `SHA256SUMS.txt` ile birlikte GitHub Release olarak yayınlar. `v0.2.0-beta.1`
+gibi son ekli tag'ler ön sürüm (pre-release) olur ve uygulama içi güncelleme denetimi bunları
+dikkate almaz. Tag ile `Cargo.toml` uyuşmazsa derleme tag'deki sürümü kullanır ve uyarı verir.
 
 ## 📄 Lisans
 

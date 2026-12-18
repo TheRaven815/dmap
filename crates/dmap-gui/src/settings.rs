@@ -26,6 +26,10 @@ pub struct AppSettings {
     pub exclude_patterns: Vec<String>,
     pub show_free_space: bool,
     pub show_unknown_space: bool,
+    /// Check GitHub Releases for a newer version when the app starts.
+    pub check_updates_on_startup: bool,
+    /// Release version the user chose to skip in the update banner.
+    pub skipped_update_version: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -39,6 +43,8 @@ impl Default for AppSettings {
             exclude_patterns: Vec::new(),
             show_free_space: false,
             show_unknown_space: false,
+            check_updates_on_startup: true,
+            skipped_update_version: None,
         }
     }
 }

@@ -1,9 +1,12 @@
 ; Inno Setup 6 installer script for dmap — Disk Space Analyzer
-; Build with: iscc packaging\dmap.iss
+; Build with: iscc /DMyAppVersion=0.1.0 packaging\dmap.iss
+; (the release workflow passes the version taken from the git tag)
 
 #define MyAppName "dmap"
 #define MyAppDisplayName "dmap — Disk Space Analyzer"
-#define MyAppVersion "0.1.0"
+#ifndef MyAppVersion
+  #define MyAppVersion "0.1.0"
+#endif
 #define MyAppPublisher "RavenCorp"
 #define MyAppURL "https://github.com/TheRaven815/dmap"
 #define MyAppExeName "dmap-gui.exe"

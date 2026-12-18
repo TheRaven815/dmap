@@ -80,6 +80,20 @@ what grew (`+GB`) and what shrank (`-GB`).
 
 ## 📦 Installation
 
+### Download
+
+Grab the latest build from the [Releases page](https://github.com/TheRaven815/dmap/releases/latest):
+
+| Asset | What it is |
+|---|---|
+| `dmap-<version>-x64-setup.exe` | Installer (Start menu entry, optional Explorer context menu and PATH) |
+| `dmap-<version>-x86_64-pc-windows-msvc-portable.zip` | Portable ZIP, no installation needed |
+| `SHA256SUMS.txt` | Checksums of the files above |
+
+The desktop app checks GitHub for a newer release at startup and shows a banner when one is
+available. You can turn this off, or check by hand, under **Settings → System**. From the
+command line: `dmap-cli update`.
+
 ### Build from source
 
 You need [Rust](https://rustup.rs/) **1.95 or newer**.
@@ -100,8 +114,8 @@ The binaries end up in `target\release\`:
 ### Portable ZIP / installer
 
 ```powershell
-# Portable ZIP + SHA-256 checksums in dist\
-.\packaging\build-portable.ps1 -Version 0.1.0
+# Portable ZIP + SHA-256 checksums in dist\ (version defaults to Cargo.toml)
+.\packaging\build-portable.ps1
 ```
 
 An [Inno Setup](https://jrsoftware.org/isinfo.php) script (`packaging/dmap.iss`) and a
@@ -257,6 +271,21 @@ cargo clippy --workspace --all-targets -- -D warnings   # strict lints
 cargo bench --workspace                                 # Criterion benchmarks
 cargo run --release -p dmap-core --example mem_profile  # memory profile
 ```
+
+### Releasing
+
+Releases are built by GitHub Actions ([`.github/workflows/release.yml`](.github/workflows/release.yml)).
+Bump `version` in the root `Cargo.toml`, commit, then push a tag:
+
+```powershell
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+The workflow runs the tests, builds the portable ZIP and the installer on Windows, and
+publishes them with `SHA256SUMS.txt` as a GitHub Release. Tags with a suffix such as
+`v0.2.0-beta.1` become pre-releases, which the in-app update check ignores. If the tag and
+`Cargo.toml` disagree, the build uses the tag's version and prints a warning.
 
 ## 📄 License
 

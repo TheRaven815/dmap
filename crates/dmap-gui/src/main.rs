@@ -17,6 +17,7 @@ mod search_worker;
 mod settings;
 mod tree_model;
 mod treemap_worker;
+mod update_checker;
 mod ui;
 
 use std::path::PathBuf;

@@ -1,0 +1,113 @@
+name: Release
+
+# Pushing a tag such as `v0.1.0` (or `v0.2.0-beta.1`) builds the Windows binaries,
+# the portable ZIP and the Inno Setup installer, then publishes them as a GitHub Release.
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to (re)build, e.g. v0.1.0"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  windows:
+    name: Build & publish (Windows x64)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Resolve tag
+        id: meta
+        run: |
+          $tag = "${{ github.event.inputs.tag }}"
+          if (-not $tag) { $tag = "${{ github.ref_name }}" }
+          if ($tag -notmatch '^v(\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?)$') {
+            throw "Tag '$tag' is not a semantic version tag like v1.2.3 or v1.2.3-beta.1"
+          }
+          $version = $Matches[1]
+          $prerelease = if ($version.Contains('-')) { 'true' } else { 'false' }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "prerelease=$prerelease" >> $env:GITHUB_OUTPUT
+          Write-Host "Releasing $tag (version $version, prerelease=$prerelease)"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - name: Sync Cargo version with tag
+        run: |
+          $version = "${{ steps.meta.outputs.version }}"
+          $manifest = Get-Content Cargo.toml -Raw
+          if ($manifest -notmatch '(?m)^\[workspace\.package\][\s\S]*?^version\s*=\s*"([^"]+)"') {
+            throw "Could not find [workspace.package] version in Cargo.toml"
+          }
+          $current = $Matches[1]
+          if ($current -ne $version) {
+            Write-Host "::warning::Cargo.toml version is $current but tag is v$version. Building as $version; bump Cargo.toml for the next release."
+            $pattern = '(?m)(^\[workspace\.package\][\s\S]*?^version\s*=\s*")[^"]+(")'
+            $manifest = [regex]::Replace($manifest, $pattern, "`${1}$version`${2}", 1)
+            Set-Content -Path Cargo.toml -Value $manifest -NoNewline -Encoding utf8
+          }
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-windows
+
+      - name: Test
+        run: cargo test --workspace
+
+      - name: Build portable ZIP
+        run: ./packaging/build-portable.ps1 -Version "${{ steps.meta.outputs.version }}" -OutDir dist
+
+      - name: Build installer (Inno Setup)
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --no-progress -y
+          }
+          & $iscc "/DMyAppVersion=${{ steps.meta.outputs.version }}" packaging\dmap.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
+
+      - name: Collect release assets
+        id: assets
+        run: |
+          $version = "${{ steps.meta.outputs.version }}"
+          $zip = "dist/dmap-$version-x86_64-pc-windows-msvc-portable.zip"
+          $setup = "dist/dmap-$version-x64-setup.exe"
+          foreach ($f in @($zip, $setup)) { if (-not (Test-Path $f)) { throw "Missing asset $f" } }
+          $lines = foreach ($f in @($zip, $setup)) {
+            "$((Get-FileHash $f -Algorithm SHA256).Hash.ToLower())  $(Split-Path $f -Leaf)"
+          }
+          $lines | Set-Content -Encoding ascii dist/SHA256SUMS.txt
+          Get-Content dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: dmap ${{ steps.meta.outputs.tag }}
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/dmap-${{ steps.meta.outputs.version }}-x86_64-pc-windows-msvc-portable.zip
+            dist/dmap-${{ steps.meta.outputs.version }}-x64-setup.exe
+            dist/SHA256SUMS.txt

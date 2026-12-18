@@ -5,7 +5,8 @@
     and packages them into a versioned ZIP archive with SHA-256 checksums.
 #>
 param(
-    [string]$Version = "0.1.0",
+    # Defaults to the [workspace.package] version in Cargo.toml.
+    [string]$Version = "",
     [string]$OutDir = "dist"
 )
 
@@ -14,6 +15,15 @@ $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
 Push-Location $RepoRoot
 
 try {
+    if (-not $Version) {
+        $manifest = Get-Content (Join-Path $RepoRoot "Cargo.toml") -Raw
+        if ($manifest -match '(?m)^\[workspace\.package\][\s\S]*?^version\s*=\s*"([^"]+)"') {
+            $Version = $Matches[1]
+        } else {
+            throw "Could not read the workspace version from Cargo.toml; pass -Version explicitly."
+        }
+    }
+
     Write-Host "==> Building release binaries (LTO fat, stripped symbols)..." -ForegroundColor Cyan
     cargo build --release --workspace
     if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed" }

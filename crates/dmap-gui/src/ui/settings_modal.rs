@@ -18,6 +18,7 @@ use crate::file_ops::{copy_paths_to_clipboard, reveal_in_explorer};
 use crate::icon::shared_window_icon;
 use crate::icons;
 use crate::settings::AppSettings;
+use crate::update_checker::UpdateCheckState;
 
 /// Navigation categories in the left sidebar of the Settings window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -74,6 +75,8 @@ pub struct SettingsData<'a> {
     pub cushion_params: &'a mut CushionParams,
     pub exclude_text: &'a mut String,
     pub exclude_patterns: &'a mut Vec<String>,
+    pub check_updates_on_startup: &'a mut bool,
+    pub update_state: &'a UpdateCheckState,
 }
 
 /// Actions returned when the user modifies preferences in the Settings window.
@@ -85,6 +88,8 @@ pub struct SettingsActions {
     pub size_metric_changed: Option<SizeMetric>,
     pub space_nodes_toggled: bool,
     pub palette_changed: bool,
+    pub check_updates_now: bool,
+    pub open_url: Option<String>,
 }
 
 const SAMPLE_EXTS: [Option<&str>; 8] = [
@@ -276,7 +281,7 @@ pub fn show_settings_window(
                                 render_excludes_tab(ui, palette, state, data, &mut actions);
                             }
                             SettingsTab::System => {
-                                render_system_tab(ui, palette, state);
+                                render_system_tab(ui, palette, state, data, &mut actions);
                             }
                         }
 
@@ -342,6 +347,7 @@ fn reset_all_to_defaults(data: &mut SettingsData<'_>, actions: &mut SettingsActi
         actions.palette_changed = true;
     }
     *data.cushion_params = def.cushion_params;
+    *data.check_updates_on_startup = def.check_updates_on_startup;
     data.exclude_text.clear();
     data.exclude_patterns.clear();
     actions.changed = true;
@@ -1252,6 +1258,8 @@ fn render_system_tab(
     ui: &mut egui::Ui,
     palette: ThemePalette,
     state: &mut SettingsModalState,
+    data: &mut SettingsData<'_>,
+    actions: &mut SettingsActions,
 ) {
     tab_header(
         ui,
@@ -1259,6 +1267,99 @@ fn render_system_tab(
         "Sistem & Kısayollar",
         "Yapılandırma dosyası konumu, klavye kısayolları ve uygulama bilgileri.",
     );
+
+    // 0. Updates Card
+    setting_card(ui, palette, |ui| {
+        card_heading(
+            ui,
+            palette,
+            "Güncellemeler",
+            "Yeni sürümler GitHub Releases üzerinden denetlenir. Yalnızca sürüm bilgisi okunur.",
+        );
+        ui.add_space(6.0);
+
+        if toggle_row(
+            ui,
+            palette,
+            "Başlangıçta güncellemeleri denetle",
+            "Uygulama açıldığında arka planda yeni sürüm olup olmadığına bakar.",
+            data.check_updates_on_startup,
+        ) {
+            actions.changed = true;
+        }
+
+        subtle_divider(ui, palette);
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let checking = matches!(data.update_state, UpdateCheckState::Checking);
+            let check_btn = egui::Button::new(
+                RichText::new(format!("{} Şimdi Denetle", icons::REFRESH))
+                    .size(12.0)
+                    .color(palette.text_primary),
+            )
+            .fill(palette.bg_elevated)
+            .stroke(Stroke::new(1.0_f32, palette.border_subtle))
+            .corner_radius(CornerRadius::same(6))
+            .min_size(Vec2::new(0.0, 28.0));
+            if ui.add_enabled(!checking, check_btn).clicked() {
+                actions.check_updates_now = true;
+            }
+
+            let current = dmap_core::update::CURRENT_VERSION;
+            let (text, color) = match data.update_state {
+                UpdateCheckState::Idle => {
+                    (format!("Kurulu sürüm: v{current}"), palette.text_secondary)
+                }
+                UpdateCheckState::Checking => {
+                    ("Denetleniyor…".to_string(), palette.text_secondary)
+                }
+                UpdateCheckState::UpToDate { latest } => (
+                    format!("{} Güncel (v{current}, son sürüm v{latest})", icons::CHECK),
+                    palette.success,
+                ),
+                UpdateCheckState::Available(release) => (
+                    format!(
+                        "{} Yeni sürüm: v{} (kurulu: v{current})",
+                        icons::INFO,
+                        release.version
+                    ),
+                    palette.accent,
+                ),
+                UpdateCheckState::Failed(err) => (
+                    format!("{} Denetlenemedi: {err}", icons::WARNING),
+                    palette.danger,
+                ),
+            };
+            ui.label(RichText::new(text).size(12.0).color(color));
+        });
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if let UpdateCheckState::Available(release) = data.update_state {
+                let dl_btn = egui::Button::new(
+                    RichText::new(format!("{} Sürüm sayfasını aç", icons::ARROW_RIGHT))
+                        .size(12.0)
+                        .strong()
+                        .color(palette.accent),
+                )
+                .fill(palette.bg_elevated)
+                .stroke(Stroke::new(1.0_f32, palette.accent))
+                .corner_radius(CornerRadius::same(6))
+                .min_size(Vec2::new(0.0, 28.0));
+                if ui.add(dl_btn).clicked() {
+                    actions.open_url = Some(release.html_url.clone());
+                }
+            }
+            if ui
+                .link(RichText::new("Tüm sürümler").size(11.5))
+                .clicked()
+            {
+                actions.open_url = Some(dmap_core::update::releases_page_url());
+            }
+        });
+    });
 
     // 1. Config File Card
     setting_card(ui, palette, |ui| {

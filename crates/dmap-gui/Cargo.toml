@@ -11,7 +11,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-dmap-core.workspace = true
+dmap-core = { workspace = true, features = ["update-check"] }
 dmap-scanner.workspace = true
 dmap-treemap.workspace = true
 eframe.workspace = true

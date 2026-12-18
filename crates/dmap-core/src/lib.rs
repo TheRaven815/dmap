@@ -13,6 +13,8 @@ pub mod search;
 pub mod snapshot;
 pub mod string_arena;
 pub mod units;
+#[cfg(feature = "update-check")]
+pub mod update;
 pub mod volume;
 
 pub use aggregate::{

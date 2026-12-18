@@ -20,6 +20,13 @@ serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+semver = { workspace = true, optional = true }
+ureq = { workspace = true, optional = true }
+
+[features]
+default = []
+# GitHub Releases update check (pulls in an HTTPS client).
+update-check = ["dep:ureq", "dep:semver"]
 
 [dev-dependencies]
 criterion.workspace = true

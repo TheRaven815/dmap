@@ -43,8 +43,9 @@ use crate::ui::settings_modal::{SettingsData, SettingsModalState, show_settings_
 use crate::ui::status_bar::show_status_bar;
 use crate::ui::toolbar::{
     SearchBarState, find_volume_for_target, paths_equal_ignore_case, show_search_filter_bar,
-    show_toolbar, show_uac_banner,
+    show_toolbar, show_uac_banner, show_update_banner,
 };
+use crate::update_checker::{UpdateCheckState, UpdateChecker};
 use crate::ui::tree_table::{FlatViewState, MainTab, TreeScrollState, show_main_pane};
 use crate::ui::treemap_pane::show_treemap_pane;
 
@@ -131,6 +132,12 @@ pub struct DmapApp {
     uac_banner_dismissed: bool,
     elevation_error: Option<String>,
     pending_autostart: bool,
+
+    // GitHub Releases update check
+    update_checker: UpdateChecker,
+    check_updates_on_startup: bool,
+    skipped_update_version: Option<String>,
+    update_banner_dismissed: bool,
 }
 
 impl DmapApp {
@@ -220,10 +227,18 @@ impl DmapApp {
             uac_banner_dismissed: false,
             elevation_error: None,
             pending_autostart,
+            update_checker: UpdateChecker::new(cc.egui_ctx.clone()),
+            check_updates_on_startup: settings.check_updates_on_startup,
+            skipped_update_version: settings.skipped_update_version,
+            update_banner_dismissed: false,
         };
 
         if let Some(snap_path) = launch.initial_snapshot_path {
             app.load_snapshot_from_path(&snap_path);
+        }
+
+        if app.check_updates_on_startup {
+            app.update_checker.start(false);
         }
 
         app
@@ -239,6 +254,8 @@ impl DmapApp {
             exclude_patterns: self.exclude_patterns.clone(),
             show_free_space: self.show_free_space,
             show_unknown_space: self.show_unknown_space,
+            check_updates_on_startup: self.check_updates_on_startup,
+            skipped_update_version: self.skipped_update_version.clone(),
         };
         if let Err(err) = s.save() {
             warn!(error = %err, "Failed to persist settings.json");
@@ -839,6 +856,47 @@ impl DmapApp {
         self.pending_delete_confirm.is_some() || self.active_delete_job.is_some()
     }
 
+    fn poll_update_checker(&mut self) {
+        let Some(manual) = self.update_checker.poll() else {
+            return;
+        };
+        if !manual {
+            return;
+        }
+        // A user-initiated check always reports back, and re-shows the banner even for a
+        // version that was skipped or dismissed earlier.
+        match self.update_checker.state().clone() {
+            UpdateCheckState::Available(release) => {
+                self.update_banner_dismissed = false;
+                if self.skipped_update_version.as_deref() == Some(release.version.as_str()) {
+                    self.skipped_update_version = None;
+                    self.persist_settings();
+                }
+                self.set_status_notice(
+                    format!("{} Yeni sürüm mevcut: v{}", icons::INFO, release.version),
+                    false,
+                );
+            }
+            UpdateCheckState::UpToDate { .. } => {
+                self.set_status_notice(
+                    format!(
+                        "{} dmap güncel (v{}).",
+                        icons::CHECK,
+                        dmap_core::update::CURRENT_VERSION
+                    ),
+                    false,
+                );
+            }
+            UpdateCheckState::Failed(err) => {
+                self.set_status_notice(
+                    format!("{} Güncelleme denetimi başarısız: {err}", icons::WARNING),
+                    true,
+                );
+            }
+            UpdateCheckState::Idle | UpdateCheckState::Checking => {}
+        }
+    }
+
     fn set_status_notice(&mut self, text: impl Into<String>, is_error: bool) {
         self.status_notice = Some(StatusNotice {
             text: text.into(),
@@ -1240,6 +1298,7 @@ impl eframe::App for DmapApp {
         self.poll_subtree_rescan(&ctx);
         self.poll_search_worker(&ctx);
         self.treemap_cache.poll(&ctx);
+        self.poll_update_checker();
 
         let palette = ThemePalette::for_dark(self.resolved_dark);
         let is_scanning = self.active_scan.is_some();
@@ -1339,6 +1398,14 @@ impl eframe::App for DmapApp {
             &mut actions,
         );
 
+        // 2b. "New version available" banner
+        if !self.update_banner_dismissed
+            && let UpdateCheckState::Available(release) = self.update_checker.state()
+            && self.skipped_update_version.as_deref() != Some(release.version.as_str())
+        {
+            show_update_banner(ui, palette, release, &mut actions);
+        }
+
         // Process toolbar, filter bar, and UAC actions
         if let Some(idx) = actions.selected_volume_idx
             && let Some(vol) = self.volumes.get(idx)
@@ -1407,6 +1474,16 @@ impl eframe::App for DmapApp {
             self.dispatch_search(&ctx, true);
         } else if actions.search_changed_debounced {
             self.dispatch_search(&ctx, false);
+        }
+        if let Some(url) = actions.open_update_page.take() {
+            ctx.open_url(egui::OpenUrl::new_tab(url));
+        }
+        if actions.dismiss_update_banner {
+            self.update_banner_dismissed = true;
+        }
+        if let Some(version) = actions.skip_update_version.take() {
+            self.skipped_update_version = Some(version);
+            self.persist_settings();
         }
         if actions.dismiss_uac_banner {
             self.uac_banner_dismissed = true;
@@ -1702,9 +1779,17 @@ impl eframe::App for DmapApp {
             cushion_params: &mut self.cushion_params,
             exclude_text: &mut self.exclude_text,
             exclude_patterns: &mut self.exclude_patterns,
+            check_updates_on_startup: &mut self.check_updates_on_startup,
+            update_state: self.update_checker.state(),
         };
         let settings_actions =
             show_settings_window(&ctx, palette, &mut self.settings_modal, &mut settings_data);
+        if settings_actions.check_updates_now {
+            self.update_checker.start(true);
+        }
+        if let Some(url) = settings_actions.open_url.clone() {
+            ctx.open_url(egui::OpenUrl::new_tab(url));
+        }
         if settings_actions.theme_changed {
             self.theme_applied = false;
         }

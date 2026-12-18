@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use dmap_core::{
     MftEligibility, NodeKindFilter, SearchFilter, SearchMode, SizeMetric, VolumeInfo,
-    parse_date_utc, parse_extensions_input, parse_size_input,
+    parse_date_utc, parse_extensions_input, parse_size_input, update::ReleaseInfo,
 };
 use eframe::egui::{
     self, Align, Color32, CornerRadius, Key, Margin, PopupCloseBehavior, RichText, Stroke, Vec2,
@@ -221,6 +221,9 @@ pub struct ToolbarActions {
     pub open_snapshot: bool,
     pub open_diff: bool,
     pub open_settings: bool,
+    pub open_update_page: Option<String>,
+    pub dismiss_update_banner: bool,
+    pub skip_update_version: Option<String>,
 }
 
 const TOOLBAR_H: f32 = 28.0;
@@ -1045,6 +1048,97 @@ pub fn show_uac_banner(
                         .min_size(Vec2::new(0.0, BANNER_H - 2.0));
                         if ui.add(btn).clicked() {
                             actions.relaunch_elevated = true;
+                        }
+                    });
+                },
+            );
+        });
+}
+
+/// Slim banner shown when GitHub has a newer release than the running build.
+pub fn show_update_banner(
+    ui: &mut egui::Ui,
+    palette: ThemePalette,
+    release: &ReleaseInfo,
+    actions: &mut ToolbarActions,
+) {
+    egui::Panel::top("dmap_update_banner")
+        .frame(
+            egui::Frame::NONE
+                .fill(palette.accent_soft)
+                .inner_margin(Margin::symmetric(12, 5))
+                .stroke(Stroke::new(1.0_f32, palette.accent)),
+        )
+        .show(ui, |ui| {
+            ui.spacing_mut().interact_size.y = BANNER_H;
+            ui.spacing_mut().button_padding = Vec2::new(9.0, 0.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), BANNER_H),
+                egui::Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.set_height(BANNER_H);
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(icons::tinted_fill(icons::INFO, 14.0, palette.accent));
+                    ui.label(
+                        RichText::new(format!(
+                            "Yeni sürüm mevcut: v{}  (kullandığınız: v{})",
+                            release.version,
+                            dmap_core::update::CURRENT_VERSION
+                        ))
+                        .size(12.0)
+                        .color(palette.text_primary),
+                    );
+
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        ui.set_height(BANNER_H);
+                        if ui
+                            .add(
+                                egui::Button::new(icons::tinted(
+                                    icons::CLOSE,
+                                    13.0,
+                                    palette.text_secondary,
+                                ))
+                                .frame(false)
+                                .min_size(Vec2::new(24.0, BANNER_H)),
+                            )
+                            .on_hover_text("Şimdilik gizle")
+                            .clicked()
+                        {
+                            actions.dismiss_update_banner = true;
+                        }
+
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Bu sürümü atla")
+                                        .size(12.0)
+                                        .color(palette.text_secondary),
+                                )
+                                .frame(false)
+                                .min_size(Vec2::new(0.0, BANNER_H - 2.0)),
+                            )
+                            .on_hover_text("Bu sürüm için bir daha bildirim gösterme")
+                            .clicked()
+                        {
+                            actions.skip_update_version = Some(release.version.clone());
+                        }
+
+                        let btn = egui::Button::new(
+                            RichText::new(format!("{} İndir", icons::ARROW_RIGHT))
+                                .strong()
+                                .size(12.0)
+                                .color(palette.accent),
+                        )
+                        .fill(palette.bg_elevated)
+                        .stroke(Stroke::new(1.0_f32, palette.accent))
+                        .corner_radius(CornerRadius::same(CTRL_RADIUS))
+                        .min_size(Vec2::new(0.0, BANNER_H - 2.0));
+                        if ui
+                            .add(btn)
+                            .on_hover_text(&release.html_url)
+                            .clicked()
+                        {
+                            actions.open_update_page = Some(release.html_url.clone());
                         }
                     });
                 },

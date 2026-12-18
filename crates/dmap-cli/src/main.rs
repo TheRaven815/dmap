@@ -6,6 +6,7 @@
 //!   exclude patterns, and monitoring threshold exit codes (`0` OK, `10` WARN, `11` CRIT)
 //! - `dmap-cli inspect <FILE.dmap>` — inspect or export a previously saved `.dmap` snapshot
 //! - `dmap-cli diff <BEFORE.dmap> <AFTER.dmap>` — compare two snapshots and report `+GB / -GB` deltas
+//! - `dmap-cli update` — check GitHub Releases for a newer version (`0` up to date, `10` available)
 
 use std::fs::File;
 use std::io::{self, BufWriter, IsTerminal, Write};
@@ -97,6 +98,7 @@ fn main() {
         "scan" => run_scan(&args[2..]),
         "inspect" => run_inspect(&args[2..]),
         "diff" => run_diff(&args[2..]),
+        "update" | "check-update" => run_update(&args[2..]),
         "--help" | "-h" | "help" => {
             print_help();
             EXIT_OK
@@ -124,6 +126,8 @@ fn print_help() {
     println!("  dmap-cli scan <PATH> [OPTIONS]");
     println!("  dmap-cli inspect <FILE.dmap> [OPTIONS]");
     println!("  dmap-cli diff <BEFORE.dmap> <AFTER.dmap> [OPTIONS]");
+    println!("  dmap-cli update [--format <table|json>]   Check GitHub for a newer release");
+    println!("  dmap-cli --version");
     println!();
     println!("COMMON OPTIONS:");
     println!("  --format <table|csv|json>     Output format (default: table)");
@@ -157,6 +161,104 @@ fn print_help() {
     println!();
     println!("EXIT CODES:");
     println!("  0 = OK   1 = Error   2 = Usage Error   10 = Warning Threshold   11 = Critical Threshold");
+    println!("  update: 0 = up to date   10 = newer release available   1 = check failed");
+}
+
+// ── update ──────────────────────────────────────────────────────────────────────────────────
+
+#[derive(Serialize)]
+struct UpdateJson {
+    current_version: String,
+    latest_version: Option<String>,
+    update_available: bool,
+    release_url: Option<String>,
+    error: Option<String>,
+}
+
+/// `dmap-cli update`: exits 0 when up to date, 10 when a newer release exists, 1 on error.
+fn run_update(args: &[String]) -> i32 {
+    use dmap_core::update::{CURRENT_VERSION, UpdateStatus, check_for_update, releases_page_url};
+
+    let mut format = OutputFormat::Table;
+    let mut no_color = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--format" => {
+                i += 1;
+                match args.get(i).and_then(|v| OutputFormat::parse(v)) {
+                    Some(OutputFormat::Csv) | None => {
+                        eprintln!("--format expects table or json");
+                        return EXIT_USAGE;
+                    }
+                    Some(f) => format = f,
+                }
+            }
+            "--no-color" => no_color = true,
+            other => {
+                eprintln!("Unknown option for update: '{other}'");
+                return EXIT_USAGE;
+            }
+        }
+        i += 1;
+    }
+
+    let result = check_for_update();
+    let code = match &result {
+        Ok(UpdateStatus::UpToDate { .. }) => EXIT_OK,
+        Ok(UpdateStatus::Available(_)) => EXIT_WARN,
+        Err(_) => EXIT_ERR,
+    };
+
+    if format == OutputFormat::Json {
+        let mut row = UpdateJson {
+            current_version: CURRENT_VERSION.into(),
+            latest_version: None,
+            update_available: false,
+            release_url: None,
+            error: None,
+        };
+        match &result {
+            Ok(UpdateStatus::UpToDate { latest }) => row.latest_version = Some(latest.clone()),
+            Ok(UpdateStatus::Available(info)) => {
+                row.latest_version = Some(info.version.clone());
+                row.update_available = true;
+                row.release_url = Some(info.html_url.clone());
+            }
+            Err(e) => row.error = Some(e.to_string()),
+        }
+        match serde_json::to_string_pretty(&row) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("JSON error: {e}");
+                return EXIT_ERR;
+            }
+        }
+        return code;
+    }
+
+    let ansi = Ansi::detect(no_color);
+    match result {
+        Ok(UpdateStatus::UpToDate { latest }) => {
+            println!(
+                "{} dmap {CURRENT_VERSION} is up to date (latest release: {latest}).",
+                ansi.green("OK")
+            );
+        }
+        Ok(UpdateStatus::Available(info)) => {
+            println!(
+                "{} A new version is available: {} (you have {CURRENT_VERSION})",
+                ansi.yellow("UPDATE"),
+                ansi.bold(&info.version)
+            );
+            println!("  Download: {}", ansi.cyan(&info.html_url));
+        }
+        Err(e) => {
+            eprintln!("{} Update check failed: {e}", ansi.red("ERROR"));
+            eprintln!("  Releases: {}", ansi.dim(&releases_page_url()));
+        }
+    }
+    code
 }
 
 // ── volumes ─────────────────────────────────────────────────────────────────────────────────
