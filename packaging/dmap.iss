@@ -1,11 +1,11 @@
 ; Inno Setup 6 installer script for dmap — Disk Space Analyzer
-; Build with: iscc /DMyAppVersion=0.1.1 packaging\dmap.iss
+; Build with: iscc /DMyAppVersion=0.1.2 packaging\dmap.iss
 ; (the release workflow passes the version taken from the git tag)
 
 #define MyAppName "dmap"
 #define MyAppDisplayName "dmap — Disk Space Analyzer"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.1"
+  #define MyAppVersion "0.1.2"
 #endif
 #define MyAppPublisher "RavenCorp"
 #define MyAppURL "https://github.com/TheRaven815/dmap"
@@ -74,3 +74,11 @@ Root: HKA; Subkey: "Software\Classes\Drive\shell\dmap\command"; ValueType: strin
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppDisplayName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+; In-app updates run this installer with /SILENT /RELAUNCH=1: start dmap again when done.
+Filename: "{app}\{#MyAppExeName}"; Flags: nowait runasoriginaluser; Check: ShouldRelaunch
+
+[Code]
+function ShouldRelaunch: Boolean;
+begin
+  Result := WizardSilent and (ExpandConstant('{param:RELAUNCH|0}') = '1');
+end;

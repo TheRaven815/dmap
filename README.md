@@ -107,8 +107,10 @@ Grab the latest build from the [Releases page](https://github.com/TheRaven815/dm
 | `SHA256SUMS.txt` | Checksums of the files above |
 
 The desktop app checks GitHub for a newer release at startup and shows a banner when one is
-available. You can turn this off, or check by hand, under **Settings → System**. From the
-command line: `dmap-cli update`.
+available. In an installed copy, **Download** fetches the installer in the background and checks
+its SHA-256; **Update and restart** then installs it silently and reopens dmap. The portable ZIP
+opens the release page instead. You can turn the check off, or run it by hand, under
+**Settings → System**. From the command line: `dmap-cli update`.
 
 ### Build from source
 

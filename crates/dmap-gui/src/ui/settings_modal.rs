@@ -18,7 +18,7 @@ use crate::file_ops::{copy_paths_to_clipboard, reveal_in_explorer};
 use crate::icon::shared_window_icon;
 use crate::icons;
 use crate::settings::AppSettings;
-use crate::update_checker::UpdateCheckState;
+use crate::update_checker::{InstallState, UpdateCheckState};
 
 /// Navigation categories in the left sidebar of the Settings window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -77,6 +77,10 @@ pub struct SettingsData<'a> {
     pub exclude_patterns: &'a mut Vec<String>,
     pub check_updates_on_startup: &'a mut bool,
     pub update_state: &'a UpdateCheckState,
+    /// In-app installer progress for the available release (`Idle` when not applicable).
+    pub install_state: InstallState,
+    /// `true` when this copy can download and install the available release itself.
+    pub can_self_update: bool,
 }
 
 /// Actions returned when the user modifies preferences in the Settings window.
@@ -89,6 +93,8 @@ pub struct SettingsActions {
     pub space_nodes_toggled: bool,
     pub palette_changed: bool,
     pub check_updates_now: bool,
+    pub start_update_download: bool,
+    pub install_update: bool,
     pub open_url: Option<String>,
 }
 
@@ -1274,7 +1280,7 @@ fn render_system_tab(
             ui,
             palette,
             "Güncellemeler",
-            "Yeni sürümler GitHub Releases üzerinden denetlenir. Yalnızca sürüm bilgisi okunur.",
+            "Yeni sürümler GitHub Releases üzerinden denetlenir. Kurulum dosyası yalnızca siz indirmeyi seçince indirilir ve SHA-256 ile doğrulanır.",
         );
         ui.add_space(6.0);
 
@@ -1333,11 +1339,67 @@ fn render_system_tab(
             };
             ui.label(RichText::new(text).size(12.0).color(color));
         });
+        if let InstallState::Failed(err) = &data.install_state {
+            ui.label(
+                RichText::new(format!("{} İndirme başarısız: {err}", icons::WARNING))
+                    .size(12.0)
+                    .color(palette.danger),
+            );
+        }
 
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             if let UpdateCheckState::Available(release) = data.update_state {
+                if data.can_self_update {
+                    let action_btn = |label: String| {
+                        egui::Button::new(
+                            RichText::new(label)
+                                .size(12.0)
+                                .strong()
+                                .color(palette.accent),
+                        )
+                        .fill(palette.bg_elevated)
+                        .stroke(Stroke::new(1.0_f32, palette.accent))
+                        .corner_radius(CornerRadius::same(6))
+                        .min_size(Vec2::new(0.0, 28.0))
+                    };
+                    match &data.install_state {
+                        InstallState::Idle | InstallState::Failed(_) => {
+                            let label = if matches!(data.install_state, InstallState::Failed(_)) {
+                                format!("{} Tekrar indir", icons::REFRESH)
+                            } else {
+                                format!("{} İndir", icons::ARROW_RIGHT)
+                            };
+                            if ui.add(action_btn(label)).clicked() {
+                                actions.start_update_download = true;
+                            }
+                        }
+                        InstallState::Downloading { downloaded, total } => {
+                            let fraction = if *total > 0 {
+                                (*downloaded as f32 / *total as f32).clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            ui.add(
+                                egui::ProgressBar::new(fraction)
+                                    .desired_width(140.0)
+                                    .show_percentage(),
+                            );
+                        }
+                        InstallState::Ready(_) => {
+                            if ui
+                                .add(action_btn(format!(
+                                    "{} Güncelle ve yeniden başlat",
+                                    icons::REFRESH
+                                )))
+                                .clicked()
+                            {
+                                actions.install_update = true;
+                            }
+                        }
+                    }
+                }
                 let dl_btn = egui::Button::new(
                     RichText::new(format!("{} Sürüm sayfasını aç", icons::ARROW_RIGHT))
                         .size(12.0)

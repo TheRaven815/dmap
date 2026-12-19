@@ -16,6 +16,7 @@ use eframe::egui::{
 use crate::colors::{ThemeMode, ThemePalette};
 use crate::format::format_bytes;
 use crate::icons;
+use crate::update_checker::InstallState;
 
 /// Relative or custom last-modified date range presets for search filtering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -224,6 +225,8 @@ pub struct ToolbarActions {
     pub open_update_page: Option<String>,
     pub dismiss_update_banner: bool,
     pub skip_update_version: Option<String>,
+    pub start_update_download: bool,
+    pub install_update: bool,
 }
 
 const TOOLBAR_H: f32 = 28.0;
@@ -1060,6 +1063,9 @@ pub fn show_update_banner(
     ui: &mut egui::Ui,
     palette: ThemePalette,
     release: &ReleaseInfo,
+    install: &InstallState,
+    can_self_update: bool,
+    busy: bool,
     actions: &mut ToolbarActions,
 ) {
     egui::Panel::top("dmap_update_banner")
@@ -1123,22 +1129,110 @@ pub fn show_update_banner(
                             actions.skip_update_version = Some(release.version.clone());
                         }
 
-                        let btn = egui::Button::new(
-                            RichText::new(format!("{} İndir", icons::ARROW_RIGHT))
-                                .strong()
-                                .size(12.0)
-                                .color(palette.accent),
-                        )
-                        .fill(palette.bg_elevated)
-                        .stroke(Stroke::new(1.0_f32, palette.accent))
-                        .corner_radius(CornerRadius::same(CTRL_RADIUS))
-                        .min_size(Vec2::new(0.0, BANNER_H - 2.0));
-                        if ui
-                            .add(btn)
-                            .on_hover_text(&release.html_url)
-                            .clicked()
-                        {
-                            actions.open_update_page = Some(release.html_url.clone());
+                        let primary = |label: String| {
+                            egui::Button::new(
+                                RichText::new(label)
+                                    .strong()
+                                    .size(12.0)
+                                    .color(palette.accent),
+                            )
+                            .fill(palette.bg_elevated)
+                            .stroke(Stroke::new(1.0_f32, palette.accent))
+                            .corner_radius(CornerRadius::same(CTRL_RADIUS))
+                            .min_size(Vec2::new(0.0, BANNER_H - 2.0))
+                        };
+
+                        if !can_self_update {
+                            if ui
+                                .add(primary(format!("{} İndir", icons::ARROW_RIGHT)))
+                                .on_hover_text(&release.html_url)
+                                .clicked()
+                            {
+                                actions.open_update_page = Some(release.html_url.clone());
+                            }
+                            return;
+                        }
+
+                        match install {
+                            InstallState::Idle => {
+                                let size = release
+                                    .installer
+                                    .as_ref()
+                                    .map_or(0, |a| a.size);
+                                if ui
+                                    .add(primary(format!("{} İndir", icons::ARROW_RIGHT)))
+                                    .on_hover_text(format!(
+                                        "Kurulum dosyasını indirir ({})",
+                                        format_bytes(size)
+                                    ))
+                                    .clicked()
+                                {
+                                    actions.start_update_download = true;
+                                }
+                            }
+                            InstallState::Downloading { downloaded, total } => {
+                                let fraction = if *total > 0 {
+                                    (*downloaded as f32 / *total as f32).clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                ui.add(
+                                    egui::ProgressBar::new(fraction)
+                                        .desired_width(120.0)
+                                        .desired_height(8.0)
+                                        .fill(palette.accent),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "İndiriliyor… %{:.0}",
+                                        fraction * 100.0
+                                    ))
+                                    .size(12.0)
+                                    .color(palette.text_secondary),
+                                );
+                            }
+                            InstallState::Ready(_) => {
+                                let resp = ui.add_enabled(
+                                    !busy,
+                                    primary(format!(
+                                        "{} Güncelle ve yeniden başlat",
+                                        icons::REFRESH
+                                    )),
+                                );
+                                let resp = if busy {
+                                    resp.on_disabled_hover_text(
+                                        "Süren işlem bitince güncelleyebilirsiniz",
+                                    )
+                                } else {
+                                    resp.on_hover_text(
+                                        "dmap kapanır, güncelleme kurulur ve uygulama yeniden açılır",
+                                    )
+                                };
+                                if resp.clicked() {
+                                    actions.install_update = true;
+                                }
+                            }
+                            InstallState::Failed(err) => {
+                                if ui
+                                    .add(primary(format!("{} Tekrar dene", icons::REFRESH)))
+                                    .clicked()
+                                {
+                                    actions.start_update_download = true;
+                                }
+                                if ui
+                                    .link(RichText::new("Sürüm sayfası").size(12.0))
+                                    .on_hover_text(&release.html_url)
+                                    .clicked()
+                                {
+                                    actions.open_update_page = Some(release.html_url.clone());
+                                }
+                                ui.label(
+                                    RichText::new(format!("{} {err}", icons::WARNING))
+                                        .size(12.0)
+                                        .color(palette.danger),
+                                )
+                                .on_hover_text(err);
+                            }
                         }
                     });
                 },

@@ -45,7 +45,7 @@ use crate::ui::toolbar::{
     SearchBarState, find_volume_for_target, paths_equal_ignore_case, show_search_filter_bar,
     show_toolbar, show_uac_banner, show_update_banner,
 };
-use crate::update_checker::{UpdateCheckState, UpdateChecker};
+use crate::update_checker::{InstallState, UpdateCheckState, UpdateChecker, UpdateInstaller};
 use crate::ui::tree_table::{FlatViewState, MainTab, TreeScrollState, show_main_pane};
 use crate::ui::treemap_pane::show_treemap_pane;
 
@@ -135,6 +135,7 @@ pub struct DmapApp {
 
     // GitHub Releases update check
     update_checker: UpdateChecker,
+    update_installer: UpdateInstaller,
     check_updates_on_startup: bool,
     skipped_update_version: Option<String>,
     update_banner_dismissed: bool,
@@ -228,6 +229,7 @@ impl DmapApp {
             elevation_error: None,
             pending_autostart,
             update_checker: UpdateChecker::new(cc.egui_ctx.clone()),
+            update_installer: UpdateInstaller::new(cc.egui_ctx.clone()),
             check_updates_on_startup: settings.check_updates_on_startup,
             skipped_update_version: settings.skipped_update_version,
             update_banner_dismissed: false,
@@ -897,6 +899,37 @@ impl DmapApp {
         }
     }
 
+    fn start_update_download(&mut self) {
+        if let UpdateCheckState::Available(release) = self.update_checker.state() {
+            let release = release.clone();
+            self.update_installer.start_download(&release);
+        }
+    }
+
+    /// Starts the downloaded installer and closes the window. Returns `true` when closing.
+    fn install_downloaded_update(&mut self, ctx: &egui::Context) -> bool {
+        if self.active_delete_job.is_some() {
+            return false;
+        }
+        let UpdateCheckState::Available(release) = self.update_checker.state() else {
+            return false;
+        };
+        let InstallState::Ready(installer) = self.update_installer.state_for(release) else {
+            return false;
+        };
+        match self.update_installer.launch_installer(&installer) {
+            Ok(()) => {
+                self.persist_settings();
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                true
+            }
+            Err(msg) => {
+                self.set_status_notice(format!("{} {msg}", icons::WARNING), true);
+                false
+            }
+        }
+    }
+
     fn set_status_notice(&mut self, text: impl Into<String>, is_error: bool) {
         self.status_notice = Some(StatusNotice {
             text: text.into(),
@@ -1409,7 +1442,18 @@ impl eframe::App for DmapApp {
             && let UpdateCheckState::Available(release) = self.update_checker.state()
             && self.skipped_update_version.as_deref() != Some(release.version.as_str())
         {
-            show_update_banner(ui, palette, release, &mut actions);
+            let install = self.update_installer.state_for(release);
+            let can_self_update = UpdateInstaller::can_self_update(release);
+            let busy = self.active_delete_job.is_some();
+            show_update_banner(
+                ui,
+                palette,
+                release,
+                &install,
+                can_self_update,
+                busy,
+                &mut actions,
+            );
         }
 
         // Process toolbar, filter bar, and UAC actions
@@ -1483,6 +1527,12 @@ impl eframe::App for DmapApp {
         }
         if let Some(url) = actions.open_update_page.take() {
             ctx.open_url(egui::OpenUrl::new_tab(url));
+        }
+        if actions.start_update_download {
+            self.start_update_download();
+        }
+        if actions.install_update && self.install_downloaded_update(&ctx) {
+            return;
         }
         if actions.dismiss_update_banner {
             self.update_banner_dismissed = true;
@@ -1775,6 +1825,13 @@ impl eframe::App for DmapApp {
         }
 
         // 9. Stage 7 Native OS Windows: Settings Persistence & Snapshot Diff Comparison
+        let (install_state, can_self_update) = match self.update_checker.state() {
+            UpdateCheckState::Available(release) => (
+                self.update_installer.state_for(release),
+                UpdateInstaller::can_self_update(release),
+            ),
+            _ => (InstallState::Idle, false),
+        };
         let mut settings_data = SettingsData {
             theme_mode: &mut self.theme_mode,
             size_unit: &mut self.size_unit,
@@ -1787,11 +1844,19 @@ impl eframe::App for DmapApp {
             exclude_patterns: &mut self.exclude_patterns,
             check_updates_on_startup: &mut self.check_updates_on_startup,
             update_state: self.update_checker.state(),
+            install_state,
+            can_self_update,
         };
         let settings_actions =
             show_settings_window(&ctx, palette, &mut self.settings_modal, &mut settings_data);
         if settings_actions.check_updates_now {
             self.update_checker.start(true);
+        }
+        if settings_actions.start_update_download {
+            self.start_update_download();
+        }
+        if settings_actions.install_update && self.install_downloaded_update(&ctx) {
+            return;
         }
         if let Some(url) = settings_actions.open_url.clone() {
             ctx.open_url(egui::OpenUrl::new_tab(url));

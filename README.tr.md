@@ -108,7 +108,10 @@ Son sürümü [Releases sayfasından](https://github.com/TheRaven815/dmap/releas
 | `SHA256SUMS.txt` | Yukarıdaki dosyaların özetleri |
 
 Masaüstü uygulaması açılışta GitHub'da yeni sürüm olup olmadığına bakar ve varsa bir bildirim
-şeridi gösterir. Bunu **Ayarlar → Sistem** altından kapatabilir ya da elle denetleyebilirsiniz.
+şeridi gösterir. Kurulumla yüklenmiş sürümde **İndir** kurulum dosyasını arka planda indirip
+SHA-256 özetini doğrular; ardından **Güncelle ve yeniden başlat** güncellemeyi sessizce kurar ve
+dmap'i yeniden açar. Taşınabilir ZIP sürümünde bunun yerine sürüm sayfası açılır. Denetimi
+**Ayarlar → Sistem** altından kapatabilir ya da elle başlatabilirsiniz.
 Komut satırından: `dmap-cli update`.
 
 ### Kaynaktan derleme
