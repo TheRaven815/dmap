@@ -4,10 +4,8 @@
 
 use std::path::Path;
 
-use dmap_core::{
-    ExtId, NodeFlags, NodeId, SearchOutcome, SizeMetric, SortColumn, TreeArena,
-};
-use dmap_scanner::{LiveItemStatus, ScanPhase, ScanProgress};
+use dmap_core::{ExtId, NodeFlags, NodeId, SearchOutcome, SizeMetric, SortColumn, TreeArena};
+use dmap_scanner::{LiveItemStatus, ProgressEstimate, ScanPhase, ScanProgress};
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Key, Margin, Pos2, Rect, RichText, Sense,
     Stroke, Vec2,
@@ -367,28 +365,27 @@ fn show_live_scanning_tree(
                             ScanPhase::Completed => "Tamamlandı",
                             ScanPhase::Cancelled => "İptal Ediliyor...",
                         };
-                        if p.mft_records_total > 0 {
-                            let f = (p.mft_records_processed as f32 / p.mft_records_total as f32)
-                                .clamp(0.0, 1.0);
-                            (lbl, f, false)
-                        } else {
-                            let f = ((time_secs as f32 * 0.45) % 1.0).clamp(0.06, 0.94);
-                            (lbl, f, true)
+                        match p.estimate() {
+                            ProgressEstimate::Exact(f) => (lbl, f, Some("")),
+                            ProgressEstimate::Approximate(f) => (lbl, f, Some("~")),
+                            ProgressEstimate::Unknown => {
+                                let f = ((time_secs as f32 * 0.45) % 1.0).clamp(0.06, 0.94);
+                                (lbl, f, None)
+                            }
                         }
                     }
-                    None => ("Tarama başlatılıyor...", 0.15, true),
+                    None => ("Tarama başlatılıyor...", 0.15, None),
                 };
 
-                let bar = if animate_bar {
-                    egui::ProgressBar::new(bar_frac)
+                let bar = match animate_bar {
+                    None => egui::ProgressBar::new(bar_frac)
                         .desired_width(140.0)
                         .desired_height(14.0)
-                        .animate(true)
-                } else {
-                    egui::ProgressBar::new(bar_frac)
+                        .animate(true),
+                    Some(prefix) => egui::ProgressBar::new(bar_frac)
                         .desired_width(140.0)
                         .desired_height(14.0)
-                        .text(format!("{:.0}%", bar_frac * 100.0))
+                        .text(format!("{prefix}{:.0}%", bar_frac * 100.0)),
                 };
                 ui.add(bar);
 
@@ -512,6 +509,11 @@ fn show_live_scanning_tree(
             None
         }
     });
+    // Root row bar fill: exact (MFT) or estimated (bytes / volume used); Pac-Man when unknown.
+    let root_fill = progress.and_then(|p| match p.estimate() {
+        ProgressEstimate::Exact(f) | ProgressEstimate::Approximate(f) => Some(f),
+        ProgressEstimate::Unknown => None,
+    });
 
     // 3. Virtualized Live Tree Rows (Root + live top-level children)
     egui::ScrollArea::vertical()
@@ -568,8 +570,8 @@ fn show_live_scanning_tree(
                     );
                     if bar_rect.width() > 8.0 {
                         painter.rect_filled(bar_rect, CornerRadius::same(3), palette.bar_track);
-                        if let Some(pct) = mft_pct {
-                            let fill_w = (bar_rect.width() * (pct as f32 / 100.0)).max(2.0);
+                        if let Some(frac) = root_fill {
+                            let fill_w = (bar_rect.width() * frac).max(2.0);
                             let fill = Rect::from_min_size(
                                 bar_rect.min,
                                 Vec2::new(fill_w, bar_rect.height()),

@@ -7,7 +7,8 @@ use eframe::egui::{
 
 use crate::colors::ThemePalette;
 use crate::file_ops::{
-    ActiveDeleteJob, DeleteBatchPlan, DeleteJobReport, DeleteMode, classify_node_safety,
+    ActiveDeleteJob, DeleteBatchPlan, DeleteJobReport, DeleteMode, DeleteStage,
+    classify_node_safety,
 };
 use crate::format::{format_bytes, format_count, format_duration};
 use crate::icon::shared_window_icon;
@@ -602,11 +603,11 @@ pub fn show_delete_progress_modal(
     job: &mut ActiveDeleteJob,
 ) {
     let p = job.latest_progress.clone();
-    let frac = if p.total > 0 {
-        (p.completed as f32 / p.total as f32).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
+    let frac = p.display_fraction();
+    if p.eta.is_some() {
+        // Windows reports nothing while moving: keep the time-based estimate animating.
+        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+    }
     let is_perm = job.mode == DeleteMode::Permanent;
     let accent_col = if is_perm { palette.danger } else { palette.accent };
 
@@ -638,9 +639,13 @@ pub fn show_delete_progress_modal(
                 );
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
-                        RichText::new(format!("%{:.0}", frac * 100.0))
-                            .size(12.5)
-                            .color(palette.text_secondary),
+                        RichText::new(format!(
+                            "{}%{:.0}",
+                            if is_perm { "" } else { "~" },
+                            frac * 100.0
+                        ))
+                        .size(12.5)
+                        .color(palette.text_secondary),
                     );
                 });
             });
@@ -657,6 +662,26 @@ pub fn show_delete_progress_modal(
                 fill.set_width((rect.width() * frac).max(6.0));
                 painter.rect_filled(fill, CornerRadius::same(3), accent_col);
             }
+
+            let entries_text = match p.stage {
+                DeleteStage::Deleting => format!(
+                    "{} / {} dosya ve klasör silindi",
+                    format_count(p.entries_done.min(p.entries_total)),
+                    format_count(p.entries_total),
+                ),
+                DeleteStage::Counting => format!(
+                    "Windows {} dosya ve klasörü sayıyor...",
+                    format_count(p.entries_total)
+                ),
+                DeleteStage::Moving => {
+                    "Taşınıyor (tahmini süre). Bu aşama durdurulamaz.".to_string()
+                }
+            };
+            ui.label(
+                RichText::new(entries_text)
+                    .size(11.5)
+                    .color(palette.text_secondary),
+            );
 
             ui.add(
                 egui::Label::new(
@@ -686,7 +711,12 @@ pub fn show_delete_progress_modal(
 
         dialog_footer(ui, palette, |ui| {
             if job.cancelling {
-                ui.add_enabled(false, secondary_button("Durduruluyor...", palette));
+                let label = if p.stage == DeleteStage::Moving {
+                    "Taşıma bitince durdurulacak"
+                } else {
+                    "Durduruluyor..."
+                };
+                ui.add_enabled(false, secondary_button(label, palette));
             } else if ui.add(secondary_button("Durdur", palette)).clicked() {
                 job.request_cancel();
             }

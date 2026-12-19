@@ -71,8 +71,8 @@ jobs:
         with:
           shared-key: release-windows
 
-      - name: Test
-        run: cargo test --workspace
+      # No test step here: CI already runs clippy and the full test suite on every push to
+      # main, and a tag build cannot reuse those caches, so re-testing cost ~12 minutes.
 
       - name: Build portable ZIP
         run: ./packaging/build-portable.ps1 -Version "${{ steps.meta.outputs.version }}" -OutDir dist

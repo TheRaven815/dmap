@@ -16,5 +16,5 @@ pub use engine::{
     AccessDeniedEntry, ScanEngineKind, ScanOptions, ScanResult, ScanSummary, SubfolderMftPolicy,
     is_volume_root, scan_path, select_engine,
 };
-pub use progress::{LiveItemStatus, LiveScanEntry, ScanPhase, ScanProgress};
+pub use progress::{LiveItemStatus, LiveScanEntry, ProgressEstimate, ScanPhase, ScanProgress};
 pub use volume::{discover_volumes, is_elevated, volume_for_path};

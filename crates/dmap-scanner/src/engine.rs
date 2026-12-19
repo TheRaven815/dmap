@@ -213,6 +213,12 @@ pub fn scan_path(
     let volume = volume_for_path(target).ok().flatten();
     let chosen = select_engine(target, volume.as_ref(), options);
 
+    if let Some(vol) = volume.as_ref()
+        && is_volume_root(target, vol)
+    {
+        tracker.set_estimated_total_bytes(vol.used_bytes());
+    }
+
     info!(
         target = %target.display(),
         engine = %chosen,

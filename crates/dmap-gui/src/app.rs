@@ -547,6 +547,9 @@ impl DmapApp {
             engine: self.engine_override,
             sort_metric: self.size_metric,
             include_space_nodes: false,
+            // Keep NTFS internals ($MFT, $LogFile, orphans) out of the tree: they are not real
+            // paths and must never look deletable.
+            include_ntfs_metadata: false,
             exclude_patterns: self.exclude_patterns.clone(),
             ..ScanOptions::default()
         };

@@ -1,8 +1,10 @@
 //! OS-native file operations, critical system path safety guard, background batch deletion
 //! worker (Recycle Bin & Permanent Delete), and background incremental subtree rescan worker.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -97,6 +99,10 @@ pub fn classify_node_safety(arena: &TreeArena, node_id: NodeId) -> PathSafety {
     classify_path_str_safety(&full_path, node.flags)
 }
 
+/// Name of the synthetic folder that `$MFT` scans can create for NTFS system metadata
+/// (mirrors `NTFS_METADATA_DIR_NAME` in the scanner's MFT tree builder).
+const NTFS_METADATA_GROUP_NAME: &str = "[System / NTFS Metadata]";
+
 /// Pure path-based safety classifier (exposed for deterministic cross-platform unit testing).
 pub fn classify_path_str_safety(full_path: &str, flags: NodeFlags) -> PathSafety {
     let trimmed = full_path.trim();
@@ -108,6 +114,18 @@ pub fn classify_path_str_safety(full_path: &str, flags: NodeFlags) -> PathSafety
 
     // Normalize slashes to `\` for case-insensitive Windows rule matching, and `/` for Unix.
     let norm_win = normalize_win_path(trimmed);
+
+    // 0. Synthetic `[System / NTFS Metadata]` group from `$MFT` scans (e.g. in saved scan files):
+    //    its paths do not exist on disk and its contents are file system internals.
+    // (Checked on the raw path: the name itself contains `/`, which normalization rewrites.)
+    if trimmed
+        .to_ascii_lowercase()
+        .contains(&NTFS_METADATA_GROUP_NAME.to_ascii_lowercase())
+    {
+        return PathSafety::Blocked {
+            reason: "NTFS sistem meta verisi silinemez.".to_string(),
+        };
+    }
 
     // 1. Volume / drive roots & UNC share roots (`C:\`, `/`, `\\server\share`)
     if is_drive_or_fs_root(&norm_win, trimmed) {
@@ -670,38 +688,337 @@ pub fn copy_paths_to_clipboard(ctx: &egui::Context, paths: &[String]) {
 // Low-Level Safe Deletion Primitives
 // ============================================================================
 
-/// Moves a single file or directory to the OS Recycle Bin / Trash.
-pub fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::UI::Shell::{
-            FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
-            SHFILEOPSTRUCTW, SHFileOperationW,
-        };
+/// Error message used when the user stops a running deletion.
+const CANCELLED_MSG: &str = "İşlem kullanıcı tarafından durduruldu.";
 
-        // `SHFileOperationW` requires a double-NUL-terminated list of paths without `\\?\`.
-        let raw_str = path.to_string_lossy();
-        let cleaned = raw_str.strip_prefix(r"\\?\").unwrap_or(&raw_str);
-        let mut from_w: Vec<u16> = Path::new(cleaned).as_os_str().encode_wide().collect();
-        from_w.push(0);
-        from_w.push(0);
+/// Windows Recycle Bin support through the shell's `IFileOperation` engine, which (unlike
+/// `SHFileOperationW`) reports per-operation progress and can be aborted mid-way.
+#[cfg(windows)]
+mod shell_recycle {
+    use std::cell::{Cell, RefCell};
+    use std::path::Path;
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
 
-        // SAFETY: `SHFILEOPSTRUCTW` is zero-initialized and `from_w` is double-NUL-terminated.
-        let mut op: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
-        op.wFunc = FO_DELETE;
-        op.pFrom = from_w.as_ptr();
-        op.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI) as u16;
+    use tracing::debug;
+    use windows::Win32::System::Com::{
+        CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
+        CoInitializeEx, CoUninitialize,
+    };
+    use windows::Win32::UI::Shell::{
+        COPYENGINE_E_USER_CANCELLED, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+        FOF_WANTNUKEWARNING, FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE, FileOperation,
+        IFileOperation, IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellItem,
+        SHCreateItemFromParsingName, TSF_DELETE_RECYCLE_IF_POSSIBLE,
+    };
+    use windows_core::{HRESULT, HSTRING, PCWSTR, Ref, implement};
 
-        let code = unsafe { SHFileOperationW(&mut op) };
-        if code == 0 && op.fAnyOperationsAborted == 0 {
-            Ok(())
-        } else if op.fAnyOperationsAborted != 0 {
-            Err("İşlem işletim sistemi tarafından iptal edildi.".to_string())
-        } else {
-            Err(describe_shfileop_error(code))
+    use super::{CANCELLED_MSG, RecycleProgress};
+
+    /// Message shown when Windows would permanently delete an item instead of recycling it.
+    pub(super) const TOO_BIG_MSG: &str = "Bu öğe Geri Dönüşüm Kutusu'na sığmıyor; Windows onu \
+         kalıcı olarak silecekti. İşlem yapılmadı. Silmek istiyorsanız \"Kalıcı Sil\" kullanın.";
+
+    /// Keeps COM initialized (single-threaded apartment) for the lifetime of the value.
+    struct ComApartment {
+        owned: bool,
+    }
+
+    impl ComApartment {
+        fn enter() -> Self {
+            // SAFETY: plain COM initialization on the current (worker) thread.
+            let hr =
+                unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+            Self { owned: hr.is_ok() }
         }
     }
+
+    impl Drop for ComApartment {
+        fn drop(&mut self) {
+            if self.owned {
+                // SAFETY: balanced with the successful `CoInitializeEx` in `enter`.
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    /// How long the silent "move" stage is expected to take relative to the counting stage
+    /// (measured on NTFS: ~3.1 s moving after ~2.7 s counting for 4 000 small files).
+    const MOVE_TO_COUNT_RATIO: f64 = 1.2;
+
+    #[implement(IFileOperationProgressSink)]
+    struct ProgressSink {
+        cancel: Arc<AtomicBool>,
+        on_progress: RefCell<Box<dyn FnMut(RecycleProgress)>>,
+        would_be_permanent: Rc<Cell<bool>>,
+        item_error: Rc<Cell<Option<HRESULT>>>,
+        /// Files + folders the last scan found in the item (counting-stage denominator).
+        expected_entries: u64,
+        counted: Cell<u64>,
+        moving: Cell<bool>,
+        started: Instant,
+    }
+
+    impl ProgressSink {
+        fn check_cancel(&self) -> windows_core::Result<()> {
+            if self.cancel.load(Ordering::Relaxed) {
+                Err(COPYENGINE_E_USER_CANCELLED.into())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[allow(non_snake_case)]
+    impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
+        fn StartOperations(&self) -> windows_core::Result<()> {
+            self.check_cancel()
+        }
+        fn FinishOperations(&self, _hr: HRESULT) -> windows_core::Result<()> {
+            Ok(())
+        }
+        fn PreRenameItem(
+            &self,
+            _: u32,
+            _: Ref<IShellItem>,
+            _: &PCWSTR,
+        ) -> windows_core::Result<()> {
+            self.check_cancel()
+        }
+        fn PostRenameItem(
+            &self,
+            _: u32,
+            _: Ref<IShellItem>,
+            _: &PCWSTR,
+            _: HRESULT,
+            _: Ref<IShellItem>,
+        ) -> windows_core::Result<()> {
+            Ok(())
+        }
+        fn PreMoveItem(
+            &self,
+            _: u32,
+            _: Ref<IShellItem>,
+            _: Ref<IShellItem>,
+            _: &PCWSTR,
+        ) -> windows_core::Result<()> {
+            self.check_cancel()
+        }
+        fn PostMoveItem(
+            &self,
+            _: u32,
+            _: Ref<IShellItem>,
+            _: Ref<IShellItem>,
+            _: &PCWSTR,
+            _: HRESULT,
+            _: Ref<IShellItem>,
+        ) -> windows_core::Result<()> {
+            Ok(())
+        }
+        fn PreCopyItem(
+            &self,
+            _: u32,
+            _: Ref<IShellItem>,
+            _: Ref<IShellItem>,
+            _: &PCWSTR,
+        ) -> windows_core::Result<()> {
+            self.check_cancel()
+        }
+        fn PostCopyItem(
+            &self,
+            _: u32,
+            _: Ref<IShellItem>,
+            _: Ref<IShellItem>,
+            _: &PCWSTR,
+            _: HRESULT,
+            _: Ref<IShellItem>,
+        ) -> windows_core::Result<()> {
+            Ok(())
+        }
+        fn PreDeleteItem(&self, dwflags: u32, _: Ref<IShellItem>) -> windows_core::Result<()> {
+            self.check_cancel()?;
+            debug!(dwflags, "IFileOperation PreDeleteItem");
+            // Without this flag the shell is about to destroy the item instead of recycling it
+            // (e.g. larger than the Recycle Bin quota). Abort: the user asked for a recoverable
+            // delete.
+            if dwflags & (TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32) == 0 {
+                self.would_be_permanent.set(true);
+                return Err(COPYENGINE_E_USER_CANCELLED.into());
+            }
+            Ok(())
+        }
+        fn PostDeleteItem(
+            &self,
+            _: u32,
+            _: Ref<IShellItem>,
+            hrdelete: HRESULT,
+            _: Ref<IShellItem>,
+        ) -> windows_core::Result<()> {
+            if hrdelete.is_err() && self.item_error.get().is_none() {
+                self.item_error.set(Some(hrdelete));
+            }
+            Ok(())
+        }
+        fn PreNewItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR) -> windows_core::Result<()> {
+            self.check_cancel()
+        }
+        fn PostNewItem(
+            &self,
+            _: u32,
+            _: Ref<IShellItem>,
+            _: &PCWSTR,
+            _: &PCWSTR,
+            _: u32,
+            _: HRESULT,
+            _: Ref<IShellItem>,
+        ) -> windows_core::Result<()> {
+            Ok(())
+        }
+        fn UpdateProgress(&self, iworktotal: u32, iworksofar: u32) -> windows_core::Result<()> {
+            // Observed shell behaviour when recycling a folder: while it enumerates the tree it
+            // calls `UpdateProgress(0, 0)` once per discovered entry; then it reports
+            // `0/total`, stays silent while moving, and finishes with `total/total`.
+            let event = if iworktotal == 0 {
+                let counted = self.counted.get() + 1;
+                self.counted.set(counted);
+                let frac = counted as f64 / self.expected_entries.max(1) as f64;
+                Some(RecycleProgress::Counting(frac.min(1.0) as f32))
+            } else if iworksofar < iworktotal {
+                (!self.moving.replace(true)).then(|| RecycleProgress::Moving {
+                    expected: self.started.elapsed().mul_f64(MOVE_TO_COUNT_RATIO),
+                })
+            } else {
+                Some(RecycleProgress::Done)
+            };
+            if let Some(event) = event {
+                (self.on_progress.borrow_mut())(event);
+            }
+            self.check_cancel()
+        }
+        fn ResetTimer(&self) -> windows_core::Result<()> {
+            Ok(())
+        }
+        fn PauseTimer(&self) -> windows_core::Result<()> {
+            Ok(())
+        }
+        fn ResumeTimer(&self) -> windows_core::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Moves `path` to the Recycle Bin, reporting progress (`0.0..=1.0`) through `on_progress`.
+    /// Never deletes permanently: if Windows cannot recycle the item, nothing is done.
+    pub(super) fn recycle(
+        path: &Path,
+        expected_entries: u64,
+        cancel: &Arc<AtomicBool>,
+        on_progress: impl FnMut(RecycleProgress) + 'static,
+    ) -> Result<(), String> {
+        let _com = ComApartment::enter();
+
+        // The shell parser does not accept the `\\?\` verbatim prefix.
+        let raw = path.to_string_lossy();
+        let cleaned = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+
+        let would_be_permanent = Rc::new(Cell::new(false));
+        let item_error = Rc::new(Cell::new(None));
+        let sink: IFileOperationProgressSink = ProgressSink {
+            cancel: Arc::clone(cancel),
+            on_progress: RefCell::new(Box::new(on_progress)),
+            would_be_permanent: Rc::clone(&would_be_permanent),
+            item_error: Rc::clone(&item_error),
+            expected_entries,
+            counted: Cell::new(0),
+            moving: Cell::new(false),
+            started: Instant::now(),
+        }
+        .into();
+
+        let fail =
+            |e: windows_core::Error| format!("Geri Dönüşüm Kutusu'na taşınamadı: {}", e.message());
+
+        // SAFETY: standard COM calls on an STA thread; all interfaces are reference-counted.
+        let (perform, aborted) = unsafe {
+            let op: IFileOperation =
+                CoCreateInstance(&FileOperation, None, CLSCTX_ALL).map_err(fail)?;
+            op.SetOperationFlags(
+                FOF_ALLOWUNDO
+                    | FOFX_RECYCLEONDELETE
+                    | FOF_NOCONFIRMATION
+                    | FOF_SILENT
+                    | FOF_NOERRORUI
+                    // Backstop: if our own check in `PreDeleteItem` were bypassed, Windows asks
+                    // before destroying an item instead of doing it silently.
+                    | FOF_WANTNUKEWARNING
+                    | FOFX_EARLYFAILURE,
+            )
+            .map_err(fail)?;
+            let item: IShellItem =
+                SHCreateItemFromParsingName(&HSTRING::from(cleaned), None).map_err(fail)?;
+            let cookie = op.Advise(&sink).map_err(fail)?;
+            op.DeleteItem(&item, None).map_err(fail)?;
+            let perform = op.PerformOperations();
+            let aborted = op
+                .GetAnyOperationsAborted()
+                .map(|b| b.as_bool())
+                .unwrap_or(false);
+            let _ = op.Unadvise(cookie);
+            (perform, aborted)
+        };
+
+        if would_be_permanent.get() {
+            return Err(TOO_BIG_MSG.to_string());
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CANCELLED_MSG.to_string());
+        }
+        if let Some(hr) = item_error.get() {
+            return Err(fail(hr.into()));
+        }
+        perform.map_err(fail)?;
+        if aborted || path.exists() {
+            return Err("İşlem Windows tarafından iptal edildi.".to_string());
+        }
+        Ok(())
+    }
+}
+
+/// Progress events reported while an item is moved to the Recycle Bin.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RecycleProgress {
+    /// Windows is enumerating the item; fraction of the expected entries counted so far.
+    Counting(f32),
+    /// Counting finished; Windows is moving the item and reports nothing until done.
+    /// `expected` is an estimate of how long that takes.
+    Moving { expected: Duration },
+    /// The move finished.
+    Done,
+}
+
+/// Moves a single file or directory to the OS Recycle Bin / Trash, reporting progress where
+/// the platform exposes it. `expected_entries` is the item's file + folder count from the last
+/// scan. Stops early when `cancel` is set (Windows: only while it is still counting).
+pub fn move_to_recycle_bin(
+    path: &Path,
+    expected_entries: u64,
+    cancel: &Arc<AtomicBool>,
+    on_progress: impl FnMut(RecycleProgress) + 'static,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        shell_recycle::recycle(path, expected_entries, cancel, on_progress)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (expected_entries, cancel, on_progress);
+        move_to_trash_platform(path)
+    }
+}
+
+#[cfg(not(windows))]
+fn move_to_trash_platform(path: &Path) -> Result<(), String> {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         linux_desktop::move_to_trash(path)
@@ -730,63 +1047,91 @@ pub fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
     }
 }
 
-#[cfg(windows)]
-fn describe_shfileop_error(code: i32) -> String {
-    match code {
-        2 => "Dosya veya klasör bulunamadı (zaten silinmiş olabilir).".to_string(),
-        5 => "Erişim reddedildi (yönetici yetkisi gerekebilir veya dosya kilitli).".to_string(),
-        32 | 33 => "Dosya başka bir işlem tarafından kullanılıyor.".to_string(),
-        1223 => "İşlem iptal edildi.".to_string(),
-        0x78 => "Güvenlik izinleri nedeniyle taşınamadı.".to_string(),
-        0x402 => "Kaynak yol bulunamadı.".to_string(),
-        other => format!("Geri Dönüşüm Kutusu'na taşınamadı (Win32 hata kodu: 0x{other:X})."),
-    }
-}
-
 /// Permanently deletes a single file, symlink/junction, or directory tree from disk.
 ///
 /// Never follows symlinks or Windows directory junctions into their targets.
+#[cfg(test)]
 pub fn delete_permanently(path: &Path) -> Result<(), String> {
+    delete_permanently_with_progress(path, &AtomicBool::new(false), &mut || {})
+}
+
+/// Permanently deletes `path` entry by entry, calling `on_entry` after each removed file,
+/// directory or link and stopping (with [`CANCELLED_MSG`]) as soon as `cancel` is set.
+///
+/// Never follows symlinks or Windows directory junctions into their targets.
+pub fn delete_permanently_with_progress(
+    path: &Path,
+    cancel: &AtomicBool,
+    on_entry: &mut dyn FnMut(),
+) -> Result<(), String> {
     let meta = std::fs::symlink_metadata(path).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => "Dosya veya klasör diskte bulunamadı.".to_string(),
         std::io::ErrorKind::PermissionDenied => "Erişim reddedildi.".to_string(),
         _ => format!("Meta veri okunamadı: {e}"),
     })?;
 
-    let ft = meta.file_type();
-    if ft.is_symlink() || is_windows_reparse_point(&meta) {
-        // Remove ONLY the link/junction itself, never traverse its target!
-        let res = if meta.is_dir() {
+    if meta.is_dir() && !meta.file_type().is_symlink() && !is_windows_reparse_point(&meta) {
+        remove_dir_contents(path, cancel, on_entry)?;
+    }
+    remove_single_entry(path, &meta)?;
+    on_entry();
+    Ok(())
+}
+
+/// Removes everything inside `dir` (depth-first) without removing `dir` itself.
+fn remove_dir_contents(
+    dir: &Path,
+    cancel: &AtomicBool,
+    on_entry: &mut dyn FnMut(),
+) -> Result<(), String> {
+    let entries = std::fs::read_dir(dir).or_else(|e| {
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            clear_readonly_single(dir);
+            std::fs::read_dir(dir)
+        } else {
+            Err(e)
+        }
+    });
+    let entries = entries.map_err(|e| format!("Klasör okunamadı ({}): {e}", dir.display()))?;
+
+    for entry in entries {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CANCELLED_MSG.to_string());
+        }
+        let entry = entry.map_err(|e| format!("Klasör okunamadı ({}): {e}", dir.display()))?;
+        let child = entry.path();
+        let meta = std::fs::symlink_metadata(&child)
+            .map_err(|e| format!("Meta veri okunamadı ({}): {e}", child.display()))?;
+        if meta.is_dir() && !meta.file_type().is_symlink() && !is_windows_reparse_point(&meta) {
+            remove_dir_contents(&child, cancel, on_entry)?;
+        }
+        remove_single_entry(&child, &meta)?;
+        on_entry();
+    }
+    Ok(())
+}
+
+/// Removes one file, empty directory, symlink or junction (never its target), retrying once
+/// after clearing a read-only attribute.
+fn remove_single_entry(path: &Path, meta: &std::fs::Metadata) -> Result<(), String> {
+    let remove = || {
+        if is_dir_like(meta) {
             std::fs::remove_dir(path)
         } else {
             std::fs::remove_file(path)
-        };
-        return res.map_err(|e| format!("Bağlantı kaldırılamadı: {e}"));
-    }
-
-    if ft.is_dir() {
-        if let Err(err) = std::fs::remove_dir_all(path) {
-            if err.kind() == std::io::ErrorKind::PermissionDenied {
-                // Retry once after clearing read-only attributes inside the subtree.
-                clear_readonly_recursive(path);
-                std::fs::remove_dir_all(path)
-                    .map_err(|e2| format!("Klasör kalıcı olarak silinemedi: {e2}"))?;
-            } else {
-                return Err(format!("Klasör kalıcı olarak silinemedi: {err}"));
-            }
         }
-        Ok(())
-    } else {
-        if let Err(err) = std::fs::remove_file(path) {
-            if err.kind() == std::io::ErrorKind::PermissionDenied {
-                clear_readonly_single(path);
-                std::fs::remove_file(path)
-                    .map_err(|e2| format!("Dosya kalıcı olarak silinemedi: {e2}"))?;
-            } else {
-                return Err(format!("Dosya kalıcı olarak silinemedi: {err}"));
+    };
+    match remove() {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            clear_readonly_single(path);
+            if let Some(parent) = path.parent() {
+                clear_readonly_single(parent);
             }
+            remove().map_err(|e2| format!("Silinemedi ({}): {e2}", path.display()))
         }
-        Ok(())
+        Err(err) => Err(format!("Silinemedi ({}): {err}", path.display())),
     }
 }
 
@@ -800,6 +1145,20 @@ fn is_windows_reparse_point(meta: &std::fs::Metadata) -> bool {
 #[cfg(not(windows))]
 fn is_windows_reparse_point(_meta: &std::fs::Metadata) -> bool {
     false
+}
+
+/// `true` for directories and for directory links (symlinks/junctions), which must be removed
+/// with `remove_dir` on Windows.
+#[cfg(windows)]
+fn is_dir_like(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+    (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0
+}
+
+#[cfg(not(windows))]
+fn is_dir_like(meta: &std::fs::Metadata) -> bool {
+    meta.is_dir()
 }
 
 fn clear_readonly_single(path: &Path) {
@@ -821,28 +1180,6 @@ fn clear_readonly_single(path: &Path) {
     }
 }
 
-fn clear_readonly_recursive(root: &Path) {
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        clear_readonly_single(&dir);
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if let Ok(ft) = entry.file_type() {
-                    if ft.is_symlink() {
-                        continue;
-                    }
-                    if ft.is_dir() {
-                        stack.push(p);
-                    } else {
-                        clear_readonly_single(&p);
-                    }
-                }
-            }
-        }
-    }
-}
-
 // ============================================================================
 // Background Batch Deletion Worker
 // ============================================================================
@@ -855,6 +1192,138 @@ pub struct DeleteProgress {
     pub current_path: String,
     pub succeeded_so_far: usize,
     pub failed_so_far: usize,
+    /// Overall progress `0.0..=1.0`, weighted by the number of files/folders in each target.
+    pub fraction: f32,
+    /// Files + folders processed so far (exact for permanent delete, estimated for recycling).
+    pub entries_done: u64,
+    /// Files + folders in the whole batch, as known from the last scan.
+    pub entries_total: u64,
+    pub stage: DeleteStage,
+    /// Time-based extrapolation while Windows moves an item without reporting progress.
+    pub eta: Option<DeleteEta>,
+}
+
+/// What the deletion worker is doing right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteStage {
+    /// Deleting entry by entry (permanent delete): exact counts.
+    Deleting,
+    /// Windows is counting the item's files before recycling it.
+    Counting,
+    /// Windows is moving the item to the Recycle Bin; no progress reports, cannot be stopped.
+    Moving,
+}
+
+/// Linear time-based estimate from `from` to `to` (overall fractions) over `expected`.
+#[derive(Debug, Clone, Copy)]
+pub struct DeleteEta {
+    pub started: Instant,
+    pub expected: Duration,
+    pub from: f32,
+    pub to: f32,
+}
+
+/// Share of an item's progress bar given to Windows' counting stage when recycling.
+const RECYCLE_COUNT_SHARE: f32 = 0.5;
+/// An extrapolated stage never shows more than this share of its span before it really ends.
+const ETA_MAX_SHARE: f32 = 0.9;
+
+impl DeleteProgress {
+    /// Fraction to draw now, extrapolating over time while Windows reports nothing.
+    pub fn display_fraction(&self) -> f32 {
+        match self.eta {
+            Some(eta) => {
+                let t = eta.started.elapsed().as_secs_f32() / eta.expected.as_secs_f32().max(0.1);
+                eta.from + (eta.to - eta.from) * t.min(ETA_MAX_SHARE)
+            }
+            None => self.fraction,
+        }
+        .clamp(0.0, 1.0)
+    }
+}
+
+/// Minimum delay between two progress messages sent to the UI.
+const DELETE_PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Builds weighted, throttled [`DeleteProgress`] snapshots for the deletion worker.
+struct DeleteProgressEmitter {
+    tx: mpsc::Sender<DeleteProgress>,
+    ctx: egui::Context,
+    snapshot: DeleteProgress,
+    last_sent: Instant,
+    done_weight: u64,
+    current_weight: u64,
+}
+
+impl DeleteProgressEmitter {
+    fn begin_item(
+        &mut self,
+        index: usize,
+        path: &Path,
+        weight: u64,
+        succeeded: usize,
+        failed: usize,
+        stage: DeleteStage,
+    ) {
+        self.snapshot.completed = index;
+        self.snapshot.current_path = path.to_string_lossy().into_owned();
+        self.snapshot.succeeded_so_far = succeeded;
+        self.snapshot.failed_so_far = failed;
+        self.snapshot.stage = stage;
+        self.snapshot.eta = None;
+        self.current_weight = weight;
+        self.emit(0.0, true);
+    }
+
+    /// Reports the fraction (`0.0..=1.0`) of the current item that is done.
+    fn item_progress(&mut self, item_fraction: f32) {
+        self.emit(item_fraction, false);
+    }
+
+    fn recycle_event(&mut self, event: RecycleProgress) {
+        match event {
+            RecycleProgress::Counting(f) => self.emit(f * RECYCLE_COUNT_SHARE, false),
+            RecycleProgress::Moving { expected } => {
+                self.snapshot.stage = DeleteStage::Moving;
+                self.snapshot.eta = Some(DeleteEta {
+                    started: Instant::now(),
+                    expected,
+                    from: self.overall_fraction(RECYCLE_COUNT_SHARE),
+                    to: self.overall_fraction(1.0),
+                });
+                self.emit(RECYCLE_COUNT_SHARE, true);
+            }
+            RecycleProgress::Done => {
+                self.snapshot.eta = None;
+                self.emit(1.0, true);
+            }
+        }
+    }
+
+    fn overall_fraction(&self, item_fraction: f32) -> f32 {
+        let total = self.snapshot.entries_total.max(1);
+        let done = self.done_weight as f64
+            + f64::from(item_fraction.clamp(0.0, 1.0)) * self.current_weight as f64;
+        (done / total as f64).clamp(0.0, 1.0) as f32
+    }
+
+    fn end_item(&mut self) {
+        self.done_weight = self.done_weight.saturating_add(self.current_weight);
+        self.current_weight = 0;
+    }
+
+    fn emit(&mut self, item_fraction: f32, force: bool) {
+        if !force && self.last_sent.elapsed() < DELETE_PROGRESS_INTERVAL {
+            return;
+        }
+        let fraction = self.overall_fraction(item_fraction);
+        self.snapshot.fraction = fraction;
+        self.snapshot.entries_done =
+            (f64::from(fraction) * self.snapshot.entries_total as f64).round() as u64;
+        self.last_sent = Instant::now();
+        let _ = self.tx.send(self.snapshot.clone());
+        self.ctx.request_repaint();
+    }
 }
 
 /// A single failure entry recorded during batch deletion.
@@ -892,16 +1361,39 @@ pub enum DeletePoll {
 impl ActiveDeleteJob {
     pub fn start(plan: &DeleteBatchPlan, ctx: egui::Context) -> Self {
         let mode = plan.mode;
-        let targets: Vec<(NodeId, PathBuf)> = plan
+        // Each target is weighted by how many files/folders it holds (itself included), so the
+        // bar moves in proportion to the real work instead of jumping once per selected item.
+        let targets: Vec<(NodeId, PathBuf, u64)> = plan
             .deletable
             .iter()
-            .map(|t| (t.node_id, t.full_path.clone()))
+            .map(|t| {
+                let weight = t.file_count.saturating_add(t.dir_count).saturating_add(1);
+                (t.node_id, t.full_path.clone(), weight)
+            })
             .collect();
         let total = targets.len();
+        let entries_total: u64 = targets.iter().map(|t| t.2).sum();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_worker = Arc::clone(&cancel);
         let (progress_tx, progress_rx) = mpsc::channel::<DeleteProgress>();
         let (result_tx, result_rx) = mpsc::channel::<DeleteJobReport>();
+        let initial_progress = DeleteProgress {
+            completed: 0,
+            total,
+            current_path: String::new(),
+            succeeded_so_far: 0,
+            failed_so_far: 0,
+            fraction: 0.0,
+            entries_done: 0,
+            entries_total,
+            stage: if mode == DeleteMode::RecycleBin {
+                DeleteStage::Counting
+            } else {
+                DeleteStage::Deleting
+            },
+            eta: None,
+        };
+        let worker_initial = initial_progress.clone();
 
         thread::Builder::new()
             .name("dmap-gui-delete".to_string())
@@ -910,31 +1402,69 @@ impl ActiveDeleteJob {
                 let mut succeeded_nodes = Vec::with_capacity(targets.len());
                 let mut failed = Vec::new();
                 let mut cancelled = false;
+                let emitter = Rc::new(RefCell::new(DeleteProgressEmitter {
+                    tx: progress_tx,
+                    ctx: ctx.clone(),
+                    snapshot: worker_initial,
+                    last_sent: Instant::now(),
+                    done_weight: 0,
+                    current_weight: 0,
+                }));
 
-                for (idx, (node_id, path)) in targets.into_iter().enumerate() {
+                for (idx, (node_id, path, weight)) in targets.into_iter().enumerate() {
                     if cancel_worker.load(Ordering::Relaxed) {
                         cancelled = true;
                         break;
                     }
 
-                    let _ = progress_tx.send(DeleteProgress {
-                        completed: idx,
-                        total,
-                        current_path: path.to_string_lossy().into_owned(),
-                        succeeded_so_far: succeeded_nodes.len(),
-                        failed_so_far: failed.len(),
-                    });
-                    ctx.request_repaint();
+                    emitter.borrow_mut().begin_item(
+                        idx,
+                        &path,
+                        weight,
+                        succeeded_nodes.len(),
+                        failed.len(),
+                        if mode == DeleteMode::RecycleBin {
+                            DeleteStage::Counting
+                        } else {
+                            DeleteStage::Deleting
+                        },
+                    );
 
                     let res = match mode {
-                        DeleteMode::RecycleBin => move_to_recycle_bin(&path),
-                        DeleteMode::Permanent => delete_permanently(&path),
+                        DeleteMode::RecycleBin => {
+                            let sink_emitter = Rc::clone(&emitter);
+                            move_to_recycle_bin(&path, weight, &cancel_worker, move |event| {
+                                sink_emitter.borrow_mut().recycle_event(event);
+                            })
+                        }
+                        DeleteMode::Permanent => {
+                            let mut removed = 0u64;
+                            delete_permanently_with_progress(&path, &cancel_worker, &mut || {
+                                removed += 1;
+                                let frac = (removed as f64 / weight as f64) as f32;
+                                emitter.borrow_mut().item_progress(frac.min(1.0));
+                            })
+                        }
                     };
+                    emitter.borrow_mut().end_item();
 
                     match res {
                         Ok(()) => {
                             info!(path = %path.display(), ?mode, "Deleted item");
                             succeeded_nodes.push(node_id);
+                        }
+                        Err(_) if cancel_worker.load(Ordering::Relaxed) => {
+                            cancelled = true;
+                            if !path.exists() {
+                                succeeded_nodes.push(node_id);
+                            } else if mode == DeleteMode::Permanent {
+                                failed.push(DeleteFailure {
+                                    path,
+                                    reason: "Durduruldu; klasörün bir kısmı silinmiş olabilir."
+                                        .to_string(),
+                                });
+                            }
+                            break;
                         }
                         Err(reason) => {
                             warn!(path = %path.display(), ?mode, %reason, "Failed to delete item");
@@ -959,13 +1489,7 @@ impl ActiveDeleteJob {
             cancel,
             progress_rx,
             result_rx,
-            latest_progress: DeleteProgress {
-                completed: 0,
-                total,
-                current_path: String::new(),
-                succeeded_so_far: 0,
-                failed_so_far: 0,
-            },
+            latest_progress: initial_progress,
             cancelling: false,
         }
     }
@@ -1049,6 +1573,7 @@ impl ActiveSubtreeRescan {
                     engine: ScanEngineKind::ParallelFallback,
                     sort_metric,
                     include_space_nodes: false,
+                    include_ntfs_metadata: false,
                     ..ScanOptions::default()
                 };
                 let result = scan_path(&path_worker, &options, cancel_worker, None);
@@ -1131,6 +1656,15 @@ mod tests {
                 .is_warning()
         );
 
+        assert!(
+            classify_path_str_safety(r"C:\[System / NTFS Metadata]", NodeFlags::SYSTEM)
+                .is_blocked()
+        );
+        assert!(
+            classify_path_str_safety(r"C:\[System / NTFS Metadata]\$Orphan_42", NodeFlags::empty())
+                .is_blocked()
+        );
+
         assert_eq!(
             classify_path_str_safety(r"C:\Users\Alice\Downloads\video.mp4", NodeFlags::empty()),
             PathSafety::Safe
@@ -1191,5 +1725,124 @@ mod tests {
 
         delete_permanently(&base).unwrap();
         assert!(!base.exists());
+    }
+
+    fn unique_temp_dir(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "dmap_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ))
+    }
+
+    /// Creates `dirs` subfolders with `files_per_dir` small files each; returns the entry count
+    /// (files + subfolders + the base folder itself).
+    fn make_tree(base: &Path, dirs: usize, files_per_dir: usize) -> u64 {
+        for d in 0..dirs {
+            let sub = base.join(format!("d{d}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            for f in 0..files_per_dir {
+                std::fs::write(sub.join(format!("f{f}.txt")), b"dmap").unwrap();
+            }
+        }
+        (dirs * files_per_dir + dirs + 1) as u64
+    }
+
+    #[test]
+    fn permanent_delete_reports_every_entry() {
+        let base = unique_temp_dir("perm_progress");
+        let expected = make_tree(&base, 3, 5);
+        let mut seen = 0u64;
+        delete_permanently_with_progress(&base, &AtomicBool::new(false), &mut || seen += 1)
+            .unwrap();
+        assert!(!base.exists());
+        assert_eq!(seen, expected);
+    }
+
+    #[test]
+    fn permanent_delete_stops_when_cancelled() {
+        let base = unique_temp_dir("perm_cancel");
+        make_tree(&base, 4, 25);
+        let cancel = AtomicBool::new(false);
+        let mut seen = 0u64;
+        let res = delete_permanently_with_progress(&base, &cancel, &mut || {
+            seen += 1;
+            if seen == 10 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        });
+        assert_eq!(res.unwrap_err(), CANCELLED_MSG);
+        assert!(
+            base.exists(),
+            "cancelled delete must leave the rest in place"
+        );
+        assert_eq!(seen, 10);
+        delete_permanently(&base).unwrap();
+    }
+
+    /// Moves a generated folder into the real Recycle Bin. Ignored by default because it
+    /// changes the machine's Recycle Bin; run with `cargo test -- --ignored`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "uses the real Windows Recycle Bin"]
+    fn recycles_folder_with_counting_and_moving_events() {
+        let base = unique_temp_dir("recycle_progress");
+        let entries = make_tree(&base, 20, 200);
+        let events = Rc::new(RefCell::new(Vec::<RecycleProgress>::new()));
+        let sink_events = Rc::clone(&events);
+        let cancel = Arc::new(AtomicBool::new(false));
+        move_to_recycle_bin(&base, entries, &cancel, move |e| {
+            sink_events.borrow_mut().push(e)
+        })
+        .unwrap();
+        assert!(!base.exists());
+
+        let events = events.borrow();
+        let counting: Vec<f32> = events
+            .iter()
+            .filter_map(|e| match e {
+                RecycleProgress::Counting(f) => Some(*f),
+                _ => None,
+            })
+            .collect();
+        eprintln!(
+            "counting events: {}, last {:?}",
+            counting.len(),
+            counting.last()
+        );
+        assert!(
+            counting.len() > 100,
+            "expected per-entry counting callbacks"
+        );
+        assert!(counting.windows(2).all(|w| w[0] <= w[1]));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, RecycleProgress::Moving { .. }))
+        );
+        assert_eq!(events.last(), Some(&RecycleProgress::Done));
+    }
+
+    /// Stopping while Windows is still counting must leave the folder untouched.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "uses the real Windows Recycle Bin"]
+    fn recycle_cancel_while_counting_keeps_folder() {
+        let base = unique_temp_dir("recycle_cancel");
+        let entries = make_tree(&base, 20, 200);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let sink_cancel = Arc::clone(&cancel);
+        let res = move_to_recycle_bin(&base, entries, &cancel, move |e| {
+            if matches!(e, RecycleProgress::Counting(f) if f > 0.1) {
+                sink_cancel.store(true, Ordering::Relaxed);
+            }
+        });
+        assert_eq!(res.unwrap_err(), CANCELLED_MSG);
+        assert!(base.exists(), "folder must stay in place after cancel");
+        assert_eq!(std::fs::read_dir(base.join("d19")).unwrap().count(), 200);
+        delete_permanently(&base).unwrap();
     }
 }

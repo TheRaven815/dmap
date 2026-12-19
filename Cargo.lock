@@ -955,7 +955,7 @@ dependencies = [
 
 [[package]]
 name = "dmap-cli"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "dmap-core",
  "dmap-scanner",
@@ -966,7 +966,7 @@ dependencies = [
 
 [[package]]
 name = "dmap-core"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "bitflags 2.13.2",
  "criterion",
@@ -986,7 +986,7 @@ dependencies = [
 
 [[package]]
 name = "dmap-gui"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "dmap-core",
  "dmap-scanner",
@@ -998,13 +998,15 @@ dependencies = [
  "serde",
  "serde_json",
  "tracing",
+ "windows",
+ "windows-core",
  "windows-sys 0.101.0",
  "winresource",
 ]
 
 [[package]]
 name = "dmap-scanner"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "criterion",
  "dmap-core",
@@ -1016,7 +1018,7 @@ dependencies = [
 
 [[package]]
 name = "dmap-treemap"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "criterion",
  "dmap-core",

@@ -99,6 +99,9 @@ pub struct ScanProgress {
     pub logical_bytes_scanned: u64,
     pub mft_records_processed: u64,
     pub mft_records_total: u64,
+    /// Expected total allocated bytes for the scan (volume used bytes when the target is a volume
+    /// root), or `0` when unknown. Drives the estimated progress bar for directory walks.
+    pub estimated_total_bytes: u64,
     pub access_denied_count: u64,
     pub elapsed: Duration,
     pub files_per_sec: f64,
@@ -106,6 +109,39 @@ pub struct ScanProgress {
     pub live_entries: Vec<LiveScanEntry>,
     /// Most recently entered active directory path (for status bar telemetry).
     pub current_path: Option<String>,
+}
+
+/// How far along a scan is, as far as it can be known.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ProgressEstimate {
+    /// Exact fraction (NTFS `$MFT` records processed / total records).
+    Exact(f32),
+    /// Approximate fraction from bytes scanned / volume used bytes. Capped below `1.0` because
+    /// some used space (metadata, shadow copies, inaccessible folders) is never seen by a walk.
+    Approximate(f32),
+    /// No basis for an estimate (e.g. a subfolder walk).
+    Unknown,
+}
+
+/// Highest fraction an [`ProgressEstimate::Approximate`] value may report before completion.
+const MAX_APPROX_FRACTION: f32 = 0.99;
+
+impl ScanProgress {
+    /// Returns the best available progress estimate for this snapshot.
+    pub fn estimate(&self) -> ProgressEstimate {
+        if self.mft_records_total > 0 {
+            let f = self.mft_records_processed as f32 / self.mft_records_total as f32;
+            return ProgressEstimate::Exact(f.clamp(0.0, 1.0));
+        }
+        if matches!(self.phase, ScanPhase::Completed) {
+            return ProgressEstimate::Exact(1.0);
+        }
+        if self.estimated_total_bytes > 0 {
+            let f = (self.bytes_scanned as f64 / self.estimated_total_bytes as f64) as f32;
+            return ProgressEstimate::Approximate(f.clamp(0.0, MAX_APPROX_FRACTION));
+        }
+        ProgressEstimate::Unknown
+    }
 }
 
 /// Shared lock-free atomic progress tracker with time-throttled emission to an optional channel.
@@ -118,6 +154,7 @@ pub(crate) struct ProgressTracker {
     logical_bytes_scanned: AtomicU64,
     mft_records_processed: AtomicU64,
     mft_records_total: AtomicU64,
+    estimated_total_bytes: AtomicU64,
     access_denied_count: AtomicU64,
     live_slots: OnceLock<Vec<LiveSlot>>,
     current_path: Mutex<Option<String>>,
@@ -142,6 +179,7 @@ impl ProgressTracker {
             logical_bytes_scanned: AtomicU64::new(0),
             mft_records_processed: AtomicU64::new(0),
             mft_records_total: AtomicU64::new(0),
+            estimated_total_bytes: AtomicU64::new(0),
             access_denied_count: AtomicU64::new(0),
             live_slots: OnceLock::new(),
             current_path: Mutex::new(None),
@@ -158,6 +196,12 @@ impl ProgressTracker {
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn set_mft_total(&self, total: u64) {
         self.mft_records_total.store(total, Ordering::Relaxed);
+    }
+
+    /// Sets the expected total allocated bytes (volume used bytes for a volume-root scan).
+    #[inline]
+    pub fn set_estimated_total_bytes(&self, total: u64) {
+        self.estimated_total_bytes.store(total, Ordering::Relaxed);
     }
 
     /// Registers the direct children of the scan target once so subsequent worker updates are
@@ -340,6 +384,7 @@ impl ProgressTracker {
         let logical_bytes_scanned = self.logical_bytes_scanned.load(Ordering::Relaxed);
         let mft_records_processed = self.mft_records_processed.load(Ordering::Relaxed);
         let mft_records_total = self.mft_records_total.load(Ordering::Relaxed);
+        let estimated_total_bytes = self.estimated_total_bytes.load(Ordering::Relaxed);
         let access_denied_count = self.access_denied_count.load(Ordering::Relaxed);
         let secs = elapsed.as_secs_f64();
         let files_per_sec = if secs > 0.000_1 {
@@ -421,6 +466,7 @@ impl ProgressTracker {
             logical_bytes_scanned,
             mft_records_processed,
             mft_records_total,
+            estimated_total_bytes,
             access_denied_count,
             elapsed,
             files_per_sec,

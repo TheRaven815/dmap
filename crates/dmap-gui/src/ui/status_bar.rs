@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use dmap_core::{NodeId, SizeMetric, TreeArena};
-use dmap_scanner::{ScanPhase, ScanProgress, ScanSummary};
+use dmap_scanner::{ProgressEstimate, ScanPhase, ScanProgress, ScanSummary};
 use eframe::egui::{self, Align, Color32, Margin, RichText, Stroke, Vec2};
 
 use crate::colors::ThemePalette;
@@ -125,21 +125,31 @@ fn show_scanning_status(
         ScanPhase::Cancelled => "İptal Ediliyor",
     };
 
-    // Deterministic progress bar for MFT phase; animated pulse for fallback phase.
-    let bar = if p.mft_records_total > 0 {
-        let frac = (p.mft_records_processed as f32 / p.mft_records_total as f32).clamp(0.0, 1.0);
-        egui::ProgressBar::new(frac)
+    // Exact bar for MFT, estimated bar (bytes / volume used) for root walks, pulse otherwise.
+    let bar = match p.estimate() {
+        ProgressEstimate::Exact(frac) => egui::ProgressBar::new(frac)
             .desired_width(180.0)
             .desired_height(15.0)
-            .text(format!("{:.0}%", frac * 100.0))
-    } else {
-        let pulse = ((p.elapsed.as_secs_f32() * 0.45) % 1.0).clamp(0.05, 0.95);
-        egui::ProgressBar::new(pulse)
+            .text(format!("{:.0}%", frac * 100.0)),
+        ProgressEstimate::Approximate(frac) => egui::ProgressBar::new(frac)
             .desired_width(180.0)
             .desired_height(15.0)
-            .animate(true)
+            .text(format!("~{:.0}%", frac * 100.0)),
+        ProgressEstimate::Unknown => {
+            let pulse = ((p.elapsed.as_secs_f32() * 0.45) % 1.0).clamp(0.05, 0.95);
+            egui::ProgressBar::new(pulse)
+                .desired_width(180.0)
+                .desired_height(15.0)
+                .animate(true)
+        }
     };
-    ui.add(bar);
+    let bar_resp = ui.add(bar);
+    if matches!(p.estimate(), ProgressEstimate::Approximate(_)) {
+        bar_resp.on_hover_text(
+            "Tahmini ilerleme: taranan boyut / sürücüdeki dolu alan. \
+             Erişilemeyen klasörler ve sistem verisi nedeniyle %100'e ulaşmayabilir.",
+        );
+    }
 
     ui.label(
         RichText::new(format!("{phase_text} ({})", target.display()))
